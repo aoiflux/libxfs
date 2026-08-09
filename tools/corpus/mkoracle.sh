@@ -104,20 +104,21 @@ oracle_b() {
 	# that error cannot take the fields above down with it.
 	xfs_db -r -c "sb 0" -c "p pquotino" "$image" >> "$dir/sb.txt" 2>/dev/null || true
 
-	# blockget walks the whole filesystem and returns a non-zero status when it
-	# finds anything wrong with it. An inode that no directory references is
-	# such a finding, and the orphan case exists to contain exactly that, so a
-	# failure here is not on its own a reason to stop: the name table blockget
-	# produced describes the connected tree correctly either way.
+	# blockget walks the whole filesystem and gives up part way through when it
+	# meets something it considers wrong, which an inode no directory references
+	# is. On the orphan case it stops after a handful of names, so the table it
+	# leaves behind is not a partial view of the truth but a truncated one, and
+	# treating it as ground truth would report most of that image as missing.
 	#
-	# What would be a reason to stop is producing no name table at all, so that
-	# is what is checked rather than the exit status.
+	# The failure is recorded rather than fatal, because the kernel still
+	# describes these images correctly and the rest of what xfs_db produces --
+	# the superblock fields and the allocation group headers, which come from
+	# different code paths -- is unaffected. Tests that need a complete name
+	# table check for this marker.
+	rm -f "$dir/ncheck.partial"
 	if ! xfs_db -r -c "blockget -n" -c "ncheck" "$image" > "$dir/ncheck.txt" 2>"$dir/ncheck.err"; then
-		if [ ! -s "$dir/ncheck.txt" ]; then
-			cat "$dir/ncheck.err" >&2
-			die "$(basename "$dir"): xfs_db produced no name table"
-		fi
-		log "$(basename "$dir"): xfs_db reported findings against this image (see ncheck.err); its name table still stands"
+		: > "$dir/ncheck.partial"
+		log "$(basename "$dir"): xfs_db stopped part way through this image (see ncheck.err); its name table is truncated and only the kernel describes this case"
 	fi
 
 	oracle_agi "$dir" "$image"

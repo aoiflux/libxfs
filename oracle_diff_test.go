@@ -209,6 +209,13 @@ func TestOracleCrossValidation(t *testing.T) {
 				}
 				named, known := ncheckInodes[record.Ino]
 				if !known {
+					// A truncated name table is missing paths by construction,
+					// so their absence says nothing. The opposite direction
+					// below still holds and is still checked: everything xfs_db
+					// did name must agree with the kernel.
+					if !corpus.NcheckComplete {
+						continue
+					}
 					t.Errorf("path %q (inode %d) present in the kernel walk but its inode is absent from xfs_db ncheck",
 						path, record.Ino)
 					continue
@@ -230,6 +237,10 @@ func TestOracleCrossValidation(t *testing.T) {
 				if record.Ino != inode {
 					t.Errorf("path %q: xfs_db reports inode %d, kernel reports %d", path, inode, record.Ino)
 				}
+			}
+			if !corpus.NcheckComplete {
+				t.Logf("xfs_db named only %d of the kernel's %d paths on this image and stopped early, so only "+
+					"the names it did produce were cross-checked", len(corpus.NcheckPaths), len(corpus.MountOracle))
 			}
 			t.Logf("%d paths agreed between the kernel and xfs_db (%d hardlink aliases named only by the kernel)",
 				len(corpus.NcheckPaths), aliases)

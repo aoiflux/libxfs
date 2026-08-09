@@ -455,6 +455,14 @@ XFS support. The two are checked against each other before either is used to
 judge libxfs. The second oracle is what covers v4 images, which kernels built
 without `CONFIG_XFS_SUPPORT_V4` refuse to mount at all.
 
+The reverse gap exists too, on exactly one case. `xfs_db`'s `blockget` stops part
+way through a filesystem it considers damaged, and an inode that no directory
+references counts as damage, so on the orphan image it names a handful of inodes
+and gives up. Its name table is recorded as truncated and only the kernel's walk
+is used for that case; the superblock fields and allocation group headers
+`xfs_db` produces come from different code paths and are unaffected, so it still
+corroborates the inode accounting there.
+
 Both describe what a walk should find. The inode accounting — `sb_icount`,
 `sb_ifree`, and every allocation group's `agi_count`, `agi_freecount` and
 `agi_unlinked` — answers the different question of how many inodes exist at all,

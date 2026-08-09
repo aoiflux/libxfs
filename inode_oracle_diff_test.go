@@ -258,14 +258,14 @@ func TestAllocatedInodeSetContainsEveryNamedInode(t *testing.T) {
 			}
 
 			missing := 0
-			for path, inodeNumber := range testCase.NcheckPaths {
-				if allocated[inodeNumber] {
+			for path, record := range testCase.expectedPaths() {
+				if allocated[record.Ino] {
 					continue
 				}
 				missing++
 				if missing <= 10 {
-					t.Errorf("inode %d (%s) is named by xfs_db but absent from the enumerated set",
-						inodeNumber, path)
+					t.Errorf("inode %d (%s) is named by the oracle but absent from the enumerated set",
+						record.Ino, path)
 				}
 			}
 			if missing > 10 {
@@ -362,13 +362,9 @@ func TestInodeCompletenessBalancesOnCorpus(t *testing.T) {
 
 			// Every path the oracle names must be reachable, and reachable
 			// inodes are counted once each however many names they have.
-			named := make(map[uint64]bool, len(testCase.NcheckPaths))
-			for _, inodeNumber := range testCase.NcheckPaths {
-				named[inodeNumber] = true
-			}
-			if uint64(len(named)) > report.ReachableInodes {
-				t.Errorf("xfs_db names %d distinct inodes but only %d were reachable",
-					len(named), report.ReachableInodes)
+			if named := uint64(testCase.distinctNamedInodes()); named != report.ReachableInodes {
+				t.Errorf("the oracle names %d distinct inodes but the walk reached %d",
+					named, report.ReachableInodes)
 			}
 
 			t.Logf("%s: %d allocated = %d reachable + %d metadata + %d unlinked + %d unreferenced",
@@ -500,9 +496,9 @@ func TestDeletedWhileOpenFilesAreRecovered(t *testing.T) {
 			// None of them may appear in the directory tree, which is what makes
 			// them invisible to every walk-based tool.
 			for inodeNumber, originalName := range testCase.DeletedWhileOpen {
-				for path, named := range testCase.NcheckPaths {
-					if named == inodeNumber {
-						t.Errorf("%s (inode %d) was deleted but xfs_db still names it %s",
+				for path, record := range testCase.expectedPaths() {
+					if record.Ino == inodeNumber {
+						t.Errorf("%s (inode %d) was deleted but the oracle still names it %s",
 							originalName, inodeNumber, path)
 					}
 				}
@@ -530,13 +526,13 @@ func TestUnlinkedInodesAreNotReachable(t *testing.T) {
 				t.Fatalf("UnlinkedInodes failed: %v", err)
 			}
 
-			named := make(map[uint64]string, len(testCase.NcheckPaths))
-			for path, inodeNumber := range testCase.NcheckPaths {
-				named[inodeNumber] = path
+			named := make(map[uint64]string)
+			for path, record := range testCase.expectedPaths() {
+				named[record.Ino] = path
 			}
 			for _, entry := range unlinked {
 				if path, present := named[entry.InodeNumber]; present {
-					t.Errorf("inode %d is on an unlinked chain but xfs_db names it %s",
+					t.Errorf("inode %d is on an unlinked chain but the oracle names it %s",
 						entry.InodeNumber, path)
 				}
 			}

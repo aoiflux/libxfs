@@ -85,6 +85,15 @@ type corpusCase struct {
 	MountOracle map[string]oracleRecord
 	// NcheckPaths is Oracle B's path set, keyed by absolute path.
 	NcheckPaths map[string]uint64
+	// NcheckComplete records whether that path set covers the whole image.
+	//
+	// xfs_db's blockget stops part way through a filesystem it considers
+	// damaged, and an inode that no directory references counts as damage, so
+	// on an image holding files deleted while still open it names only the few
+	// inodes it reached before giving up. Anything that needs the whole set has
+	// to use the kernel's walk instead, and anything comparing the two oracles
+	// has to know that only one of them saw everything.
+	NcheckComplete bool
 	// Directories is keyed by inode number.
 	Directories map[uint64]oracleDirectory
 
@@ -191,10 +200,14 @@ func (c corpusCase) unlinkedChainHeads() []uint64 {
 // A hardlinked file is one inode under several paths, so counting paths would
 // overstate the reachable set and make any reconciliation built on it wrong by
 // the number of extra links.
+// It reads from expectedPaths rather than from ncheck directly, because that
+// prefers the kernel's walk and so stays correct on an image whose xfs_db name
+// table is truncated.
 func (c corpusCase) distinctNamedInodes() int {
-	distinct := make(map[uint64]bool, len(c.NcheckPaths))
-	for _, inodeNumber := range c.NcheckPaths {
-		distinct[inodeNumber] = true
+	expected := c.expectedPaths()
+	distinct := make(map[uint64]bool, len(expected))
+	for _, record := range expected {
+		distinct[record.Ino] = true
 	}
 	return len(distinct)
 }
@@ -331,6 +344,10 @@ func loadCorpusCase(name, dir string) (corpusCase, error) {
 
 	if loaded.MountOracle, err = parseMountOracle(filepath.Join(dir, "oracle-mount.ndjson")); err != nil {
 		return loaded, err
+	}
+	loaded.NcheckComplete = true
+	if _, err := os.Stat(filepath.Join(dir, "ncheck.partial")); err == nil {
+		loaded.NcheckComplete = false
 	}
 	if loaded.NcheckPaths, err = parseNcheck(filepath.Join(dir, "ncheck.txt"), loaded.RootInode); err != nil {
 		return loaded, err
