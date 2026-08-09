@@ -78,8 +78,16 @@ begin_case() {
 	printf '%s\n' "$*" > "$dir/mkfs.args"
 
 	# v4 images make mkfs emit a deprecation notice on stderr; it is not an
-	# error and must not abort the build.
-	mkfs.xfs -q -f "$@" "$IMAGE_PATH" 2>&1 | grep -v 'deprecated' >&2 || true
+	# error and must not abort the build. Output is captured rather than piped
+	# so that mkfs's own exit status survives: filtering it through a pipe hides
+	# a real failure behind grep's status, and the next thing to go wrong is
+	# then the mount, which reports only "bad superblock" and says nothing about
+	# why there is no filesystem there.
+	if ! mkfs.xfs -q -f "$@" "$IMAGE_PATH" > "$dir/mkfs.log" 2>&1; then
+		grep -v 'deprecated' "$dir/mkfs.log" >&2 || true
+		die "case $CASE_NAME: mkfs.xfs rejected these options: $*"
+	fi
+	grep -v 'deprecated' "$dir/mkfs.log" >&2 || true
 
 	mkdir -p "$MOUNTPOINT"
 	mount -o loop "$IMAGE_PATH" "$MOUNTPOINT"
@@ -160,7 +168,11 @@ begin_proto_case() {
 	truncate -s "$IMAGE_SIZE" "$IMAGE_PATH"
 	printf '%s -p proto.txt\n' "$*" > "$dir/mkfs.args"
 
-	mkfs.xfs -q -f "$@" -p "$dir/proto.txt" "$IMAGE_PATH" 2>&1 | grep -v 'deprecated' >&2 || true
+	if ! mkfs.xfs -q -f "$@" -p "$dir/proto.txt" "$IMAGE_PATH" > "$dir/mkfs.log" 2>&1; then
+		grep -v 'deprecated' "$dir/mkfs.log" >&2 || true
+		die "case $CASE_NAME: mkfs.xfs rejected these options: $*"
+	fi
+	grep -v 'deprecated' "$dir/mkfs.log" >&2 || true
 
 	# Geometry comes from xfs_db rather than xfs_info: a v4 image cannot be
 	# mounted on this kernel, and xfs_info needs a mount point.
@@ -637,7 +649,16 @@ case_nosparse() {
 # it, so a filesystem with one group never exercises the composition at all, and
 # per-group inode accounting has nothing to disagree about. Eight groups make
 # both real.
+#
+# This case needs a larger image than the rest. The internal log lives inside a
+# single allocation group and mkfs.xfs requires it to be at least 64 MiB, so
+# eight groups carved out of the usual 320 MiB leaves 40 MiB each and mkfs
+# refuses outright. A gigabyte gives 128 MiB per group; the file is sparse, so
+# it costs almost nothing on disk.
 case_manyag() {
+	local previous_size="$IMAGE_SIZE"
+	IMAGE_SIZE="${MANYAG_IMAGE_SIZE:-1G}"
+
 	begin_case manyag -d agcount=8
 
 	# Spread inodes across groups: XFS places a new directory in the group with
@@ -648,6 +669,8 @@ case_manyag() {
 		write_file "$MOUNTPOINT/g$i/payload.bin" $((256 * 1024))
 	done
 	end_case
+
+	IMAGE_SIZE="$previous_size"
 }
 
 ALL_CASES="sf block leaf node btree dirblk16k holes files names v4 v4noftype geom1k mixed damaged deleted orphan sparse nosparse manyag"

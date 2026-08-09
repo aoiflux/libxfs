@@ -143,7 +143,9 @@ oracle_agi() {
 	local dir="$1" image="$2"
 	local agcount ag
 
-	agcount="$(awk -F'= *' '/^agcount/ {print $2}' "$dir/sb.txt" | tr -d ' ')"
+	# Matched the same way the rootino lookup above does, rather than anchored:
+	# xfs_db's field output is not guaranteed to start at column zero.
+	agcount="$(awk -F'= *' '/agcount/ {print $2}' "$dir/sb.txt" | tr -d ' ')"
 	[ -n "$agcount" ] || die "could not read agcount from $dir/sb.txt"
 
 	{
@@ -169,6 +171,10 @@ oracle_agi() {
 oracle_bulkstat() {
 	local dir="$1"
 
+	if ! command -v xfs_io >/dev/null 2>&1; then
+		log "$(basename "$dir"): xfs_io not installed, allocated-inode set left to xfs_db"
+		return 0
+	fi
 	if ! xfs_io -r -c "bulkstat" "$MOUNTPOINT" > "$dir/bulkstat.txt" 2>"$dir/bulkstat.err"; then
 		log "$(basename "$dir"): bulkstat unavailable, allocated-inode set left to xfs_db"
 		rm -f "$dir/bulkstat.txt"

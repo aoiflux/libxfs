@@ -10,9 +10,87 @@ package libxfs
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 )
+
+// TestParseOracleAllocationGroupsReadsWrappedUnlinkedArrays checks the reader
+// for the per-allocation-group dumps mkoracle.sh writes.
+//
+// It runs without a corpus because it is the one piece of oracle parsing whose
+// input shape is not fixed: xfs_db prints agi_unlinked as a 64 entry array and
+// does not promise to keep it on one line. A continuation line dropped here
+// would lose unlinked chains silently, and the tests that consume this would
+// then agree with libxfs about there being none.
+func TestParseOracleAllocationGroupsReadsWrappedUnlinkedArrays(t *testing.T) {
+	dump := "## ag 0\n" +
+		"seqno = 0\n" +
+		"length = 81920\n" +
+		"count = 64\n" +
+		"root = 3\n" +
+		"level = 1\n" +
+		"freecount = 61\n" +
+		"newino = 128\n" +
+		"unlinked[0-63] = 0:null 1:null 2:132\n" +
+		"3:null 4:133 5:null\n" +
+		"6:null 7:null\n" +
+		"uuid = 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\n" +
+		"## ag 1\n" +
+		"seqno = 1\n" +
+		"length = 81920\n" +
+		"count = 128\n" +
+		"root = 3\n" +
+		"level = 1\n" +
+		"freecount = 0\n" +
+		"unlinked[0-63] = 0:null 1:null\n"
+
+	path := filepath.Join(t.TempDir(), "agi.txt")
+	if err := os.WriteFile(path, []byte(dump), 0o644); err != nil {
+		t.Fatalf("writing the dump: %v", err)
+	}
+
+	groups, err := parseOracleAllocationGroups(path)
+	if err != nil {
+		t.Fatalf("parseOracleAllocationGroups failed: %v", err)
+	}
+	if len(groups) != 2 {
+		t.Fatalf("parsed %d allocation groups, want 2", len(groups))
+	}
+
+	first := groups[0]
+	if first.Count != 64 || first.FreeCount != 61 {
+		t.Errorf("group 0: count/freecount = %d/%d, want 64/61", first.Count, first.FreeCount)
+	}
+	if first.Root != 3 || first.Level != 1 || first.Length != 81920 {
+		t.Errorf("group 0: root/level/length = %d/%d/%d, want 3/1/81920",
+			first.Root, first.Level, first.Length)
+	}
+	if got, want := first.allocatedInodes(), uint64(3); got != want {
+		t.Errorf("group 0: allocated = %d, want %d", got, want)
+	}
+
+	// The bucket on the first line and both on the continuation lines.
+	expected := map[int]uint64{2: 132, 4: 133}
+	if len(first.UnlinkedHeads) != len(expected) {
+		t.Fatalf("group 0: recovered %v, want %v", first.UnlinkedHeads, expected)
+	}
+	for bucket, inodeNumber := range expected {
+		if first.UnlinkedHeads[bucket] != inodeNumber {
+			t.Errorf("group 0: bucket %d holds %d, want %d",
+				bucket, first.UnlinkedHeads[bucket], inodeNumber)
+		}
+	}
+
+	// The uuid line ends the array; nothing from it may be read as a bucket.
+	if len(groups[1].UnlinkedHeads) != 0 {
+		t.Errorf("group 1: recovered %v from an empty array", groups[1].UnlinkedHeads)
+	}
+	if groups[1].Count != 128 {
+		t.Errorf("group 1: count = %d, want 128", groups[1].Count)
+	}
+}
 
 // requireAllocationGroupOracle skips a case whose corpus predates the inode
 // accounting oracle, rather than passing it silently.

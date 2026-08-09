@@ -426,6 +426,13 @@ func parseOracleAllocationGroups(path string) ([]oracleAllocationGroup, error) {
 	var groups []oracleAllocationGroup
 	var current *oracleAllocationGroup
 
+	// xfs_db prints agi_unlinked as a 64 entry array, and does not promise to
+	// keep it on one line. Continuation lines carry bucket:inode pairs with no
+	// "key =" of their own, so they are consumed until the next field begins;
+	// dropping them would silently lose unlinked chains, which is the one thing
+	// this file exists to record.
+	inUnlinkedArray := false
+
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
@@ -437,6 +444,7 @@ func parseOracleAllocationGroups(path string) ([]oracleAllocationGroup, error) {
 		if strings.HasPrefix(line, "## ag ") {
 			groups = append(groups, oracleAllocationGroup{UnlinkedHeads: map[int]uint64{}})
 			current = &groups[len(groups)-1]
+			inUnlinkedArray = false
 			continue
 		}
 		if current == nil {
@@ -445,15 +453,20 @@ func parseOracleAllocationGroups(path string) ([]oracleAllocationGroup, error) {
 
 		key, raw, found := strings.Cut(line, "=")
 		if !found {
+			if inUnlinkedArray {
+				parseOracleUnlinkedBuckets(line, current.UnlinkedHeads)
+			}
 			continue
 		}
 		key = strings.TrimSpace(key)
 		raw = strings.TrimSpace(raw)
 
 		if strings.HasPrefix(key, "unlinked") {
+			inUnlinkedArray = true
 			parseOracleUnlinkedBuckets(raw, current.UnlinkedHeads)
 			continue
 		}
+		inUnlinkedArray = false
 
 		value, err := strconv.ParseUint(strings.TrimPrefix(raw, "0x"), 10, 64)
 		if err != nil {
