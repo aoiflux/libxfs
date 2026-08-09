@@ -364,9 +364,9 @@ Building the corpus needs Linux, root and `xfsprogs`:
 
 ```bash
 sudo apt install xfsprogs attr
-sudo tools/corpus/mkcorpus.sh
-sudo tools/corpus/mkoracle.sh
-tools/corpus/runtests.sh
+sudo bash tools/corpus/mkcorpus.sh
+sudo bash tools/corpus/mkoracle.sh
+bash tools/corpus/runtests.sh
 ```
 
 The tests compare the walk against the oracle path by path and directory by
@@ -387,7 +387,7 @@ The images those manifests describe are **not** committed — each is a megabyte
 or more of binary. Rebuild them from the corpus with:
 
 ```bash
-sudo tools/corpus/mkfixtures.sh
+sudo bash tools/corpus/mkfixtures.sh
 ```
 
 This writes a metadata-only copy of each image, produced with `xfs_metadump`,

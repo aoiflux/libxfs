@@ -37,7 +37,7 @@ command -v xfs_mdrestore >/dev/null 2>&1 || die "xfs_mdrestore not found"
 # sudo replaces PATH with secure_path, which does not include a toolchain
 # installed under /usr/local/go, /snap or a CI tool cache.
 command -v go >/dev/null 2>&1 || die \
-	"go toolchain not found on PATH ($PATH); if running under sudo, invoke as: sudo -E env \"PATH=\$PATH\" $0"
+	"go toolchain not found on PATH ($PATH); if running under sudo, invoke as: sudo -E env \"PATH=\$PATH\" bash $0"
 [ -d "$CORPUS_ROOT" ] || die "no corpus at $CORPUS_ROOT"
 
 rm -rf "$WORK"

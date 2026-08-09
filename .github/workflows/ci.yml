@@ -103,21 +103,21 @@ jobs:
           grep -i XFS_SUPPORT_V4 "/boot/config-$(uname -r)" 2>/dev/null \
             || echo "V4 mount support unknown on this kernel"
       - name: Build the corpus
-        run: sudo tools/corpus/mkcorpus.sh
+        run: sudo bash tools/corpus/mkcorpus.sh
       # PATH is passed through explicitly because these two scripts run the Go
       # toolchain as root, and sudo replaces PATH with secure_path, which does
       # not contain the toolchain setup-go installed.
       - name: Describe it with both oracles
-        run: sudo -E env "PATH=$PATH" tools/corpus/mkoracle.sh
+        run: sudo -E env "PATH=$PATH" bash tools/corpus/mkoracle.sh
       - name: Diff the walk against ground truth
-        run: tools/corpus/runtests.sh
+        run: bash tools/corpus/runtests.sh
       # The fixture manifests are committed but the images they describe are
       # not, so this job rebuilds the images and checks the committed
       # expectations against them. Doing it in the same job that just built the
       # corpus from scratch is what stops those expectations from drifting away
       # from what mkfs.xfs actually produces.
       - name: Rebuild the fixture images
-        run: sudo -E env "PATH=$PATH" tools/corpus/mkfixtures.sh
+        run: sudo -E env "PATH=$PATH" bash tools/corpus/mkfixtures.sh
       - name: Check the committed manifests still hold
         run: go test -count=1 -run TestCommittedCorpusFixtures -v .
       # mkfixtures.sh rewrites the manifests from the oracle. If that changed
