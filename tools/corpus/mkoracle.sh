@@ -95,10 +95,30 @@ oracle_b() {
 	# so anything reconciling a directory walk against the inode count has to
 	# account for them or report them as orphans.
 	xfs_db -r -c "sb 0" \
-		-c "p rootino blocksize dirblklog inodesize versionnum agcount agblklog inopblog icount ifree features2 rbmino rsumino uquotino gquotino pquotino" \
+		-c "p rootino blocksize dirblklog inodesize versionnum agcount agblklog inopblog icount ifree features2 rbmino rsumino uquotino gquotino" \
 		"$image" > "$dir/sb.txt" 2>&1
 
-	xfs_db -r -c "blockget -n" -c "ncheck" "$image" > "$dir/ncheck.txt" 2>"$dir/ncheck.err"
+	# sb_pquotino exists only on v5. Asking a v4 superblock for it is an error,
+	# and its absence means exactly what the reconciliation needs to know: there
+	# is no project quota inode to account for. Kept in its own invocation so
+	# that error cannot take the fields above down with it.
+	xfs_db -r -c "sb 0" -c "p pquotino" "$image" >> "$dir/sb.txt" 2>/dev/null || true
+
+	# blockget walks the whole filesystem and returns a non-zero status when it
+	# finds anything wrong with it. An inode that no directory references is
+	# such a finding, and the orphan case exists to contain exactly that, so a
+	# failure here is not on its own a reason to stop: the name table blockget
+	# produced describes the connected tree correctly either way.
+	#
+	# What would be a reason to stop is producing no name table at all, so that
+	# is what is checked rather than the exit status.
+	if ! xfs_db -r -c "blockget -n" -c "ncheck" "$image" > "$dir/ncheck.txt" 2>"$dir/ncheck.err"; then
+		if [ ! -s "$dir/ncheck.txt" ]; then
+			cat "$dir/ncheck.err" >&2
+			die "$(basename "$dir"): xfs_db produced no name table"
+		fi
+		log "$(basename "$dir"): xfs_db reported findings against this image (see ncheck.err); its name table still stands"
+	fi
 
 	oracle_agi "$dir" "$image"
 
