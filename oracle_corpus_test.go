@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,6 +100,100 @@ type corpusCase struct {
 	// these names are exactly what should no longer be reported as present,
 	// and are the only names a carver could legitimately recover.
 	DeletedNames []string
+
+	// InodeNumberShift is sb_agblklog + sb_inopblog: how far an allocation
+	// group index is shifted to compose an absolute inode number. Taken from
+	// xfs_db so that a test can convert a relative inode number without asking
+	// the library under test how.
+	InodeNumberShift uint
+
+	// Inode accounting, from xfs_db. Icount and Ifree are the superblock's own
+	// figures; LazyCounters says whether they are only written on a clean
+	// unmount and are therefore a hint rather than a fact.
+	Icount       uint64
+	Ifree        uint64
+	LazyCounters bool
+
+	// MetadataInodes are the inodes the filesystem reserves for itself. They
+	// are allocated but no directory names them, so they are the standing
+	// exception to "unreachable means deleted".
+	MetadataInodes []uint64
+
+	// AllocationGroups is every allocation group's inode header, indexed by
+	// group number. Their counts are what a walk of the inode b-trees must
+	// reproduce.
+	AllocationGroups []oracleAllocationGroup
+
+	// BulkstatInodes is the set of in-use inodes as the kernel enumerated them,
+	// independent of the directory tree. Nil when bulkstat was unavailable.
+	BulkstatInodes map[uint64]bool
+
+	// DeletedWhileOpen names the inodes the corpus builder deliberately
+	// unlinked while holding them open, keyed by the name they had before. It
+	// is the strongest ground truth in the corpus for this feature: not a
+	// derived count, but a record of exactly which files were deleted.
+	DeletedWhileOpen map[uint64]string
+}
+
+// oracleAllocationGroup is one xfs_agi as xfs_db reported it.
+type oracleAllocationGroup struct {
+	Count     uint64
+	FreeCount uint64
+	Root      uint64
+	Level     uint64
+	Length    uint64
+	// UnlinkedHeads holds the non-null agi_unlinked bucket heads, as relative
+	// inode numbers.
+	UnlinkedHeads map[int]uint64
+}
+
+// allocatedInodes returns how many inodes this group holds.
+func (g oracleAllocationGroup) allocatedInodes() uint64 {
+	if g.FreeCount > g.Count {
+		return 0
+	}
+	return g.Count - g.FreeCount
+}
+
+// totalAllocatedInodes sums what the allocation group headers say the whole
+// filesystem holds. This is the number the library has to reproduce.
+func (c corpusCase) totalAllocatedInodes() uint64 {
+	var total uint64
+	for _, group := range c.AllocationGroups {
+		total += group.allocatedInodes()
+	}
+	return total
+}
+
+// absoluteInodeNumber composes an allocation group index and a relative inode
+// number the way XFS does, using the shift xfs_db reported rather than anything
+// the library derived.
+func (c corpusCase) absoluteInodeNumber(allocationGroup int, relativeInode uint64) uint64 {
+	return uint64(allocationGroup)<<c.InodeNumberShift | relativeInode
+}
+
+// unlinkedChainHeads returns every non-empty agi_unlinked bucket head as an
+// absolute inode number.
+func (c corpusCase) unlinkedChainHeads() []uint64 {
+	var heads []uint64
+	for index, group := range c.AllocationGroups {
+		for _, relativeInode := range group.UnlinkedHeads {
+			heads = append(heads, c.absoluteInodeNumber(index, relativeInode))
+		}
+	}
+	sort.Slice(heads, func(i, j int) bool { return heads[i] < heads[j] })
+	return heads
+}
+
+// hasUnlinkedInodes reports whether any allocation group has a non-empty
+// unlinked chain, meaning the image holds files deleted while still open.
+func (c corpusCase) hasUnlinkedInodes() bool {
+	for _, group := range c.AllocationGroups {
+		if len(group.UnlinkedHeads) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (c corpusCase) hasDamagedImage() bool { return c.DamagedImagePath != "" }
@@ -197,6 +292,28 @@ func loadCorpusCase(name, dir string) (corpusCase, error) {
 		return loaded, fmt.Errorf("sb.txt did not yield rootino and blocksize")
 	}
 	loaded.DirectoryBlockSize = loaded.BlockSize << superblock["dirblklog"]
+	loaded.InodeNumberShift = uint(superblock["agblklog"] + superblock["inopblog"])
+	loaded.Icount = superblock["icount"]
+	loaded.Ifree = superblock["ifree"]
+
+	// XFS_SB_VERSION2_LAZYSBCOUNTBIT.
+	loaded.LazyCounters = superblock["features2"]&0x00000008 != 0
+
+	// A reserved inode field holds NULLFSINO, printed by xfs_db as "null" and
+	// therefore absent from the parsed map, when the filesystem has no such
+	// inode. Only the ones that are present are real.
+	for _, field := range []string{"rbmino", "rsumino", "uquotino", "gquotino", "pquotino"} {
+		if inodeNumber, present := superblock[field]; present && inodeNumber != 0 {
+			loaded.MetadataInodes = append(loaded.MetadataInodes, inodeNumber)
+		}
+	}
+
+	if loaded.AllocationGroups, err = parseOracleAllocationGroups(filepath.Join(dir, "agi.txt")); err != nil {
+		return loaded, err
+	}
+	if loaded.BulkstatInodes, err = parseBulkstat(filepath.Join(dir, "bulkstat.txt")); err != nil {
+		return loaded, err
+	}
 
 	if loaded.MountOracle, err = parseMountOracle(filepath.Join(dir, "oracle-mount.ndjson")); err != nil {
 		return loaded, err
@@ -218,6 +335,21 @@ func loadCorpusCase(name, dir string) (corpusCase, error) {
 		loaded.DamagedImagePath = damagedImage
 		loaded.DamagedDirectory = description["inode"]
 		loaded.DamagedBlockIndex = description["logical_directory_block"]
+	}
+
+	// "<inode> <original name>" per line, written by the corpus builder at the
+	// moment it unlinked each file.
+	if lines, err := os.ReadFile(filepath.Join(dir, "unlinked-inodes.txt")); err == nil {
+		loaded.DeletedWhileOpen = map[uint64]string{}
+		for _, line := range strings.Split(string(lines), "\n") {
+			number, name, found := strings.Cut(strings.TrimSpace(line), " ")
+			if !found {
+				continue
+			}
+			if inodeNumber, err := strconv.ParseUint(number, 10, 64); err == nil {
+				loaded.DeletedWhileOpen[inodeNumber] = strings.TrimSpace(name)
+			}
+		}
 	}
 
 	if names, err := os.ReadFile(filepath.Join(dir, "deleted-names.txt")); err == nil {
@@ -258,6 +390,127 @@ func parseOracleSuperblock(path string) (map[string]uint64, error) {
 	}
 	return values, nil
 }
+
+// parseOracleAllocationGroups reads the per-allocation-group inode headers that
+// mkoracle.sh dumped, split by "## ag <n>" markers.
+//
+// The unlinked array is printed by xfs_db as "unlinked[0-63] = 0:null 1:12345
+// ...". Only the buckets that name an inode are recorded; the rest are the
+// terminator and carry no information.
+func parseOracleAllocationGroups(path string) ([]oracleAllocationGroup, error) {
+	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		// A corpus built before the inode accounting was added. The tests that
+		// need it skip rather than fail.
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var groups []oracleAllocationGroup
+	var current *oracleAllocationGroup
+
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+
+		if strings.HasPrefix(line, "## ag ") {
+			groups = append(groups, oracleAllocationGroup{UnlinkedHeads: map[int]uint64{}})
+			current = &groups[len(groups)-1]
+			continue
+		}
+		if current == nil {
+			continue
+		}
+
+		key, raw, found := strings.Cut(line, "=")
+		if !found {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		raw = strings.TrimSpace(raw)
+
+		if strings.HasPrefix(key, "unlinked") {
+			parseOracleUnlinkedBuckets(raw, current.UnlinkedHeads)
+			continue
+		}
+
+		value, err := strconv.ParseUint(strings.TrimPrefix(raw, "0x"), 10, 64)
+		if err != nil {
+			continue
+		}
+		switch key {
+		case "count":
+			current.Count = value
+		case "freecount":
+			current.FreeCount = value
+		case "root":
+			current.Root = value
+		case "level":
+			current.Level = value
+		case "length":
+			current.Length = value
+		}
+	}
+	return groups, scanner.Err()
+}
+
+// parseOracleUnlinkedBuckets pulls "<bucket>:<inode>" pairs out of one
+// unlinked-array line, ignoring the null terminators.
+func parseOracleUnlinkedBuckets(raw string, into map[int]uint64) {
+	for _, field := range strings.Fields(raw) {
+		bucketText, inodeText, found := strings.Cut(field, ":")
+		if !found || inodeText == "null" {
+			continue
+		}
+		bucket, err := strconv.Atoi(bucketText)
+		if err != nil {
+			continue
+		}
+		inodeNumber, err := strconv.ParseUint(inodeText, 10, 64)
+		if err != nil || inodeNumber == 0 {
+			continue
+		}
+		into[bucket] = inodeNumber
+	}
+}
+
+// parseBulkstat extracts the inode numbers the kernel enumerated.
+//
+// xfs_io's output format has changed across xfsprogs releases, so rather than
+// pin one layout this pulls inode numbers from whichever spelling is present
+// and leaves the caller to decide whether the result is usable. Getting this
+// wrong in the lenient direction is safe: a set that is missing inodes makes
+// the test that consumes it skip, not pass wrongly.
+func parseBulkstat(path string) (map[uint64]bool, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	inodes := map[uint64]bool{}
+	for _, match := range bulkstatInodePattern.FindAllStringSubmatch(string(data), -1) {
+		if inodeNumber, err := strconv.ParseUint(match[1], 10, 64); err == nil && inodeNumber != 0 {
+			inodes[inodeNumber] = true
+		}
+	}
+	if len(inodes) == 0 {
+		return nil, nil
+	}
+	return inodes, nil
+}
+
+// bulkstatInodePattern matches "ino = 128", "bs_ino = 128" and "ino 128".
+var bulkstatInodePattern = regexp.MustCompile(`(?m)^\s*(?:bs_)?ino\s*=?\s*(\d+)`)
 
 func parseMountOracle(path string) (map[string]oracleRecord, error) {
 	file, err := os.Open(path)

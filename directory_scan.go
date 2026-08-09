@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 )
 
 // Default safety caps applied when DirectoryScanOptions leaves them unset.
@@ -208,17 +207,16 @@ func (v *Volume) validateDirectoryBlockSize() (uint64, error) {
 // space, so a number that cannot address anything on this volume is strong
 // evidence that the match is a coincidence.
 func (v *Volume) inodeAllocationState(inodeNumber uint64) (addressable bool, allocated bool) {
-	if inodeNumber == 0 || inodeNumber > math.MaxUint32 {
+	if inodeNumber == 0 {
 		return false, false
 	}
-	bits := v.ioh.relativeInodeNumberBits
-	if bits == 0 || bits >= maxRelativeInodeBits {
+	allocationGroup, relativeInodeNumber, ok := v.splitInodeNumber(inodeNumber)
+	if !ok {
 		return false, false
 	}
 
-	allocationGroupIndex := int(inodeNumber >> bits)
-	relativeInodeNumber := inodeNumber & ((uint64(1) << bits) - 1)
-	if allocationGroupIndex < 0 || allocationGroupIndex >= len(v.agInode) {
+	allocationGroupIndex := int(allocationGroup)
+	if allocationGroupIndex >= len(v.agInode) {
 		return false, false
 	}
 

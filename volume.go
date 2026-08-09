@@ -91,6 +91,32 @@ func (v *Volume) Superblock() Superblock {
 	return *v.sb
 }
 
+// AllocationGroupCount returns the number of allocation groups whose inode
+// headers were parsed when the volume was opened.
+//
+// It is normally equal to the superblock's NumberOfAllocationGroups. Prefer it
+// when indexing into [Volume.AllocationGroupInodeInfo], because it describes
+// what was actually read.
+func (v *Volume) AllocationGroupCount() int {
+	return len(v.agInode)
+}
+
+// AllocationGroupInodeInfo returns one allocation group's inode header.
+//
+// This is the authoritative source for how many inodes a group holds, and the
+// only place the unlinked-inode chain heads are exposed. Unlike the superblock
+// counters it is updated with every inode allocation, so it stays correct on an
+// image captured from a running system.
+func (v *Volume) AllocationGroupInodeInfo(index int) (InodeInformation, error) {
+	if v.IsClosed() {
+		return InodeInformation{}, ErrVolumeClosed
+	}
+	if index < 0 || index >= len(v.agInode) {
+		return InodeInformation{}, fmt.Errorf("%w: allocation group index out of bounds", ErrInvalidInodeNumber)
+	}
+	return v.agInode[index], nil
+}
+
 func (v *Volume) GetRootInode() (*Inode, error) {
 	if v.sb == nil {
 		return nil, wrapVolumeError("root_inode", ErrInvalidSuperblock)
@@ -102,7 +128,7 @@ func (v *Volume) OpenInode(inodeNumber uint64) (*Inode, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
 	}
-	if inodeNumber == 0 || inodeNumber > math.MaxUint32 {
+	if inodeNumber == 0 {
 		return nil, ErrInvalidInodeNumber
 	}
 
@@ -110,15 +136,12 @@ func (v *Volume) OpenInode(inodeNumber uint64) (*Inode, error) {
 		return shallowCopyInode(cached), nil
 	}
 
-	bits := v.ioh.relativeInodeNumberBits
-	if bits == 0 || bits >= maxRelativeInodeBits {
+	allocationGroup, relativeInodeNumber, ok := v.splitInodeNumber(inodeNumber)
+	if !ok {
 		return nil, wrapVolumeError("open_inode", wrapParseError(0, "relative_inode_bits", ErrInvalidSuperblock))
 	}
-
-	allocationGroupIndex := int(inodeNumber >> bits)
-	relativeInodeNumber := inodeNumber & ((uint64(1) << bits) - 1)
-
-	if allocationGroupIndex < 0 || allocationGroupIndex >= len(v.agInode) {
+	allocationGroupIndex := int(allocationGroup)
+	if allocationGroupIndex >= len(v.agInode) {
 		return nil, fmt.Errorf("%w: allocation group index out of bounds", ErrInvalidInodeNumber)
 	}
 
@@ -130,8 +153,10 @@ func (v *Volume) OpenInode(inodeNumber uint64) (*Inode, error) {
 		return nil, ErrInodeNotFound
 	}
 
-	agBlockNumber := uint64(allocationGroupIndex) * uint64(v.ioh.allocationGroupSize)
-	offset := int64(agBlockNumber)*int64(v.ioh.blockSize) + int64(relativeInodeNumber)*int64(v.ioh.inodeSize)
+	offset, err := v.inodeByteOffset(allocationGroup, relativeInodeNumber)
+	if err != nil {
+		return nil, err
+	}
 
 	buf := make([]byte, v.ioh.inodeSize)
 	if err := v.readAt(buf, offset); err != nil {
@@ -645,7 +670,8 @@ func (v *Volume) getRelativeInodeFromNode(allocationGroupBlockNumber uint64, rel
 	}
 
 	if header.Level == 0 {
-		return inodeFoundInLeafRecords(recordsData, header.NumberOfRecords, relativeInodeNumber, offset)
+		return inodeFoundInLeafRecords(recordsData, header.NumberOfRecords, relativeInodeNumber, offset,
+			v.sb != nil && v.sb.HasSparseInodes())
 	}
 
 	subBlockNumber, ok, err := subBlockForRelativeInode(recordsData, header.NumberOfRecords, relativeInodeNumber, offset)
@@ -705,49 +731,33 @@ func parseBtreeBlockHeader(data []byte, formatVersion uint8, blockNumberDataSize
 	}, headerSize, nil
 }
 
-func inodeFoundInLeafRecords(recordsData []byte, numberOfRecords uint16, relativeInodeNumber uint64, offset int64) (bool, error) {
+// inodeFoundInLeafRecords reports whether a leaf block allocates an inode.
+//
+// Records are decoded by the same function the enumeration in inode_btree.go
+// uses, so that lookup and enumeration cannot come to different conclusions
+// about the same record. That matters most for sparse chunks, where the four
+// bytes after ir_startino mean something different and a slot may have no
+// backing disk at all.
+func inodeFoundInLeafRecords(recordsData []byte, numberOfRecords uint16, relativeInodeNumber uint64, offset int64,
+	sparse bool) (bool, error) {
+
 	if int(numberOfRecords) > len(recordsData)/inobtRecordSize {
 		return false, wrapParseError(offset, "leaf_number_of_records", ErrInvalidInode)
 	}
 	for i := 0; i < int(numberOfRecords); i++ {
 		recordOffset := i * inobtRecordSize
-		inodeNumber, ok := readUint32BE(recordsData, recordOffset+inobtRecordOffsetStartInode)
+		chunk, ok := parseInodeChunkRecord(recordsData, recordOffset, sparse)
 		if !ok {
-			return false, wrapParseError(offset+int64(recordOffset), "leaf_inode_number", ErrInvalidInode)
+			return false, wrapParseError(offset+int64(recordOffset), "leaf_inode_record", ErrInvalidInode)
 		}
-		numberOfUnusedInodes, ok := readUint32BE(recordsData, recordOffset+inobtRecordOffsetFreeCount)
-		if !ok {
-			return false, wrapParseError(offset+int64(recordOffset+4), "leaf_unused_inode_count", ErrInvalidInode)
+
+		chunkStart := uint64(chunk.RelativeStartInode)
+		if relativeInodeNumber < chunkStart || relativeInodeNumber >= chunkStart+inobtInodesPerChunk {
+			continue
 		}
-		chunkAllocationBitmap, ok := readUint64BE(recordsData, recordOffset+inobtRecordOffsetFreeMask)
-		if !ok {
-			return false, wrapParseError(offset+int64(recordOffset+8), "leaf_chunk_bitmap", ErrInvalidInode)
-		}
-		if relativeInodeNumber >= uint64(inodeNumber) &&
-			relativeInodeNumber < uint64(inodeNumber)+inobtInodesPerChunk {
-			if !inodeAllocatedInChunk(relativeInodeNumber, uint64(inodeNumber), numberOfUnusedInodes, chunkAllocationBitmap) {
-				return false, nil
-			}
-			return true, nil
-		}
+		return chunk.IsAllocated(int(relativeInodeNumber - chunkStart)), nil
 	}
 	return false, nil
-}
-
-func inodeAllocatedInChunk(relativeInodeNumber uint64, chunkBaseInode uint64, numberOfUnusedInodes uint32, chunkAllocationBitmap uint64) bool {
-	if numberOfUnusedInodes == 0 {
-		return true
-	}
-	if relativeInodeNumber < chunkBaseInode ||
-		relativeInodeNumber >= chunkBaseInode+inobtInodesPerChunk {
-		return false
-	}
-
-	relativeIndex := relativeInodeNumber - chunkBaseInode
-
-	// In XFS inobt records, bitmap bit set indicates inode is unused.
-	isUnused := (chunkAllocationBitmap & (uint64(1) << relativeIndex)) != 0
-	return !isUnused
 }
 
 func subBlockForRelativeInode(recordsData []byte, numberOfRecords uint16, relativeInodeNumber uint64, offset int64) (uint32, bool, error) {
@@ -805,9 +815,28 @@ func (v *Volume) parseAllocationGroups() error {
 		largeExtentCounts:       sb.HasLargeExtentCounts(),
 	}
 
-	v.agInode = make([]InodeInformation, 0, sb.NumberOfAllocationGroups)
+	// Presized to what a large filesystem plausibly has, not to what this one
+	// claims. sb_agcount is attacker controlled, and reserving space for the
+	// four billion groups a crafted superblock can name would ask the runtime
+	// for hundreds of gigabytes before a single group had been read. Append
+	// grows the slice for an image that genuinely has more.
+	initialGroups := sb.NumberOfAllocationGroups
+	if initialGroups > maxPresizedAllocationGroups {
+		initialGroups = maxPresizedAllocationGroups
+	}
+	v.agInode = make([]InodeInformation, 0, initialGroups)
 	for ag := uint32(0); ag < sb.NumberOfAllocationGroups; ag++ {
-		superblockOffset := int64(ag) * int64(sb.AllocationGroupSize) * int64(sb.BlockSize)
+		// Computed in uint64 and range checked before narrowing. The product of
+		// three attacker-controlled fields overflows int64, and a wrapped
+		// offset would read from inside the volume rather than failing, which
+		// turns this loop into one that never ends.
+		startBlock := uint64(ag) * uint64(sb.AllocationGroupSize)
+		if startBlock > uint64(math.MaxInt64)/uint64(sb.BlockSize) {
+			return fmt.Errorf("%w: allocation group %d starts past the addressable range",
+				ErrInvalidSuperblock, ag)
+		}
+		superblockOffset := int64(startBlock * uint64(sb.BlockSize))
+
 		if err := v.readAt(sbData, superblockOffset); err != nil {
 			return wrapIOError("read", superblockOffset, superblockSize, err)
 		}
@@ -881,6 +910,13 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 	inodeSize, _ := readUint16BE(data, sbOffsetInodeSize)
 	numberOfInodesPerBlock, _ := readUint16BE(data, sbOffsetInodesPerBlock)
 	secondaryFeatureFlags, _ := readUint32BE(data, sbOffsetSecondaryFeatureFlags)
+	featureFlags2, _ := readUint32BE(data, sbOffsetFeatureFlags2)
+	inodeCount, _ := readUint64BE(data, sbOffsetInodeCount)
+	inodeFree, _ := readUint64BE(data, sbOffsetInodeFree)
+	realtimeBitmapInode, _ := readUint64BE(data, sbOffsetRealtimeBitmapInode)
+	realtimeSummaryInode, _ := readUint64BE(data, sbOffsetRealtimeSummaryInode)
+	userQuotaInode, _ := readUint64BE(data, sbOffsetUserQuotaInode)
+	groupQuotaInode, _ := readUint64BE(data, sbOffsetGroupQuotaInode)
 
 	var volumeLabel [sbFilesystemNameLength]byte
 	copy(volumeLabel[:], data[sbOffsetFilesystemName:sbOffsetFilesystemName+sbFilesystemNameLength])
@@ -936,11 +972,17 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 	// The feature words only exist on v5 superblocks; on v4 the space holds
 	// unrelated data and must not be interpreted.
 	var featuresCompat, featuresReadOnly, featuresIncompat, featuresLogIncompat uint32
+	var sparseInodeAlignment uint32
+	var projectQuotaInode uint64
 	if formatVersion == sbFormatVersion5 {
 		featuresCompat, _ = readUint32BE(data, superblockFeaturesCompatOffset)
 		featuresReadOnly, _ = readUint32BE(data, superblockFeaturesReadOnlyOffset)
 		featuresIncompat, _ = readUint32BE(data, superblockFeaturesIncompatOffset)
 		featuresLogIncompat, _ = readUint32BE(data, superblockFeaturesLogIncompatOffset)
+		sparseInodeAlignment, _ = readUint32BE(data, sbOffsetSparseInodeAlignment)
+		// The project quota inode was added with v5; on v4 project and group
+		// quotas share sb_gquotino and this field does not exist.
+		projectQuotaInode, _ = readUint64BE(data, sbOffsetProjectQuotaInode)
 
 		// An unrecognised incompatible feature changes the on-disk layout in
 		// a way this parser cannot account for. Reading on would silently
@@ -971,6 +1013,17 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 		FeaturesReadOnlyCompat:   featuresReadOnly,
 		FeaturesIncompat:         featuresIncompat,
 		FeaturesLogIncompat:      featuresLogIncompat,
+		Icount:                   inodeCount,
+		Ifree:                    inodeFree,
+		FeatureFlags2:            featureFlags2,
+		FeatureFlags2Backup:      secondaryFeatureFlags,
+		SparseInodeAlignment:     sparseInodeAlignment,
+
+		RealtimeBitmapInodeNumber:  realtimeBitmapInode,
+		RealtimeSummaryInodeNumber: realtimeSummaryInode,
+		UserQuotaInodeNumber:       userQuotaInode,
+		GroupQuotaInodeNumber:      groupQuotaInode,
+		ProjectQuotaInodeNumber:    projectQuotaInode,
 	}, nil
 }
 
@@ -991,12 +1044,43 @@ func parseInodeInformation(data []byte, formatVersion uint8) (*InodeInformation,
 	depth, _ := readUint32BE(data, agiOffsetInodeBtreeDepth)
 	lastChunk, _ := readUint32BE(data, agiOffsetLastAllocatedChunk)
 
-	return &InodeInformation{
+	sequenceNumber, _ := readUint32BE(data, agiOffsetSequenceNumber)
+	length, _ := readUint32BE(data, agiOffsetLength)
+	count, _ := readUint32BE(data, agiOffsetCount)
+	freeCount, _ := readUint32BE(data, agiOffsetFreeCount)
+	lastDirectoryChunk, _ := readUint32BE(data, agiOffsetLastDirectoryChunk)
+
+	info := &InodeInformation{
 		FormatVersion:       fv,
 		InodeBtreeRootBlock: root,
 		InodeBtreeDepth:     depth,
 		LastAllocatedChunk:  lastChunk,
-	}, nil
+		SequenceNumber:      sequenceNumber,
+		Length:              length,
+		Count:               count,
+		FreeCount:           freeCount,
+		LastDirectoryChunk:  lastDirectoryChunk,
+	}
+
+	for bucket := 0; bucket < agiUnlinkedBuckets; bucket++ {
+		head, ok := readUint32BE(data, agiOffsetUnlinked+bucket*4)
+		if !ok {
+			return nil, wrapParseError(int64(agiOffsetUnlinked+bucket*4), "agi_unlinked", ErrInvalidInodeInfo)
+		}
+		info.UnlinkedBuckets[bucket] = head
+	}
+
+	// The free inode b-tree fields sit past the end of the v4 structure, so
+	// they are only meaningful on v5. Reading them on a v4 image would
+	// interpret whatever else the sector happens to hold.
+	if formatVersion >= sbFormatVersion5 {
+		info.FreeInodeBtreeRootBlock, _ = readUint32BE(data, agiOffsetFreeBtreeRoot)
+		info.FreeInodeBtreeDepth, _ = readUint32BE(data, agiOffsetFreeBtreeDepth)
+		info.InodeBtreeBlocks, _ = readUint32BE(data, agiOffsetInodeBtreeSize)
+		info.FreeInodeBtreeBlocks, _ = readUint32BE(data, agiOffsetFreeBtreeSize)
+	}
+
+	return info, nil
 }
 
 // inodeFeatures carries the superblock feature bits that change how an inode

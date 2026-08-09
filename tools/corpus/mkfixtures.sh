@@ -29,6 +29,12 @@ WORK="${WORK:-/var/tmp/libxfs-fixture-build}"
 # would not reproduce the damage the case exists to test.
 SKIP_CASES="damaged"
 
+# Cases whose restored image is not expected to satisfy xfs_repair. The orphan
+# case holds inodes that were deleted while still open, which is precisely what
+# xfs_repair reclaims, so it reports them; requiring a clean run would mean
+# having no committed fixture for the one structure that records a deletion.
+EXPECT_REPAIR_FINDINGS_CASES="orphan"
+
 log() { printf '  %s\n' "$*" >&2; }
 die() { printf 'mkfixtures: %s\n' "$*" >&2; exit 1; }
 
@@ -78,8 +84,16 @@ for name in "${names[@]}"; do
 
 	# The restored image must still be a valid filesystem, or the fixture is
 	# testing the restore rather than the parser.
-	xfs_repair -n "$WORK/$name.img" >"$WORK/$name.repair" 2>&1 \
-		|| die "$name: restored image does not pass xfs_repair (see $WORK/$name.repair)"
+	if ! xfs_repair -n "$WORK/$name.img" >"$WORK/$name.repair" 2>&1; then
+		case " $EXPECT_REPAIR_FINDINGS_CASES " in
+			*" $name "*)
+				log "$name: xfs_repair -n reported the expected findings"
+				;;
+			*)
+				die "$name: restored image does not pass xfs_repair (see $WORK/$name.repair)"
+				;;
+		esac
+	fi
 
 	gzip -9 -c "$WORK/$name.img" > "$target/image.img.gz"
 	built=$((built + 1))

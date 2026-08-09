@@ -20,7 +20,7 @@
 //		fmt.Println(entry.Name, entry.InodeNumber, libxfs.DirEntryFileTypeName(entry.FileType))
 //	}
 //
-// From a volume, the API divides into four groups:
+// From a volume, the API divides into five groups:
 //
 //   - Geometry and features: [Volume.Superblock], and the feature predicates on
 //     [Superblock] such as [Superblock.HasBigTimestamps].
@@ -31,6 +31,45 @@
 //   - Directories: [Volume.ListDirectoryEntries] for the plain view, and
 //     [Volume.ScanDirectoryRecordsWithOptions] for the forensic view that also
 //     reports free slots and carved candidates.
+//   - Completeness: [Volume.EnumerateAllocatedInodes] and
+//     [Volume.InodeCompletenessReport], described below.
+//
+// # Completeness, and the inodes a walk cannot reach
+//
+// Walking directories answers "what can be reached from the root", which is not
+// the same question as "what does this volume hold". An inode that was unlinked
+// while a process still had it open, or whose parent directory entry was lost,
+// is allocated and fully readable but appears in no directory. A tree walk
+// cannot see it, and cannot tell you that it failed to.
+//
+// [Volume.EnumerateAllocatedInodes] reads the per-allocation-group inode
+// b-trees, which is the filesystem's own record of which inodes exist, and so
+// returns the complete set regardless of reachability.
+// [Volume.InodeCompletenessReport] reconciles that set against a walk of the
+// tree and partitions it four ways — reachable, filesystem metadata, unlinked,
+// and unreferenced — checking the total against both the allocation group
+// headers and the superblock counters:
+//
+//	report, err := volume.InodeCompletenessReport(ctx, libxfs.InodeCompletenessOptions{})
+//	if err != nil {
+//		return err
+//	}
+//	if !report.Balanced {
+//		// Anomalies says what did not add up; the listing is not complete.
+//	}
+//	for _, orphan := range report.Orphans {
+//		fmt.Println(orphan.InodeNumber, orphan.Class, orphan.Size)
+//	}
+//
+// Balanced reports that every inode the filesystem says it has was accounted
+// for, from three sources maintained independently of each other. That is what
+// lets a file listing be presented as complete rather than merely as what was
+// found. Orphans holds the unlinked and unreferenced inodes, which are readable
+// with the ordinary content API.
+//
+// The reconciliation is not free — it walks every allocation group's inode
+// b-tree — so [Volume.Report] omits it unless ReportOptions.IncludeInodeCompleteness
+// asks for it.
 //
 // # Reading damaged images
 //
@@ -60,7 +99,8 @@
 // leaf, node and btree directories, directory blocks larger than the
 // filesystem block size, extent-list and b-tree data forks, short-form and
 // block-based extended attributes with remote values, 64-bit "bigtime"
-// timestamps, and 64-bit (nrext64) extent counters. An image carrying an
+// timestamps, 64-bit (nrext64) extent counters, and both the classic and
+// sparse-inode layouts of the inode b-tree records. An image carrying an
 // incompatible feature this parser does not understand is refused rather than
 // silently misread.
 //

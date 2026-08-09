@@ -125,6 +125,9 @@ go build
 
 cd ../dirscan
 go build
+
+cd ../completeness
+go build
 ```
 
 ## dirscan
@@ -141,6 +144,29 @@ go run . disk.img 128 5000
 Output separates verified active entries from carved deleted candidates, and
 prints the evidence behind each candidate's confidence. Carved records are
 probabilistic and must never be presented as fact.
+
+## completeness
+
+Reconciles a walk of the directory tree against every inode the filesystem has
+allocated, and lists the ones no directory reaches: files deleted while still
+open, and files whose directory entry was lost.
+
+```bash
+cd completeness
+go run . disk.img
+go run . disk.img -json
+go run . disk.img -read ./recovered
+```
+
+The summary ends in a verdict. `balanced` means every allocated inode was
+accounted for, from three sources the filesystem maintains independently, and
+the file listing can be presented as complete. Anything else means it cannot,
+and the anomalies say why.
+
+Unreachable files are readable exactly like any other: an unlinked inode keeps
+its extents until the last reference to it goes away, so on an image captured
+while the file was open the data is entirely intact. `-read` writes each one out
+by inode number.
 
 ## Important: Windows Raw Drive Access
 

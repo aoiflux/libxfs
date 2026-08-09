@@ -14,6 +14,8 @@ and an API designed for tooling, incident response, and data recovery workflows.
 - Practical path-based and inode-based APIs for common workflows
 - Built-in support for fragmentation analysis and deleted directory artifact
   scanning
+- Self-checking completeness: reconciles a directory walk against every inode
+  the filesystem has allocated, and surfaces the ones no directory reaches
 
 ## Installation
 
@@ -143,6 +145,81 @@ Forensics:
 - `(*Volume).DirectoryArtifactReportByPath(path string) (DirectoryArtifactReport, error)`
 - `(*Volume).Report() (*XFSReport, error)`
 - `(*Volume).ReportWithOptions(options ReportOptions) (*XFSReport, error)`
+
+Completeness and unreachable inodes:
+
+- `(*Volume).EnumerateAllocatedInodes(ctx context.Context, options InodeEnumerationOptions) (InodeEnumeration, error)`
+- `(*Volume).WalkInodeChunks(ctx context.Context, options InodeEnumerationOptions, fn func(InodeChunk) error) (InodeEnumeration, error)`
+- `(*Volume).InodeCompletenessReport(ctx context.Context, options InodeCompletenessOptions) (InodeCompletenessReport, error)`
+- `(*Volume).UnlinkedInodes(ctx context.Context) ([]UnlinkedInode, []ReportAnomaly, error)`
+- `(*Volume).AllocationGroupCount() int`
+- `(*Volume).AllocationGroupInodeInfo(index int) (InodeInformation, error)`
+- `Superblock.AllocatedInodes() uint64`, `Superblock.MetadataInodeNumbers() []uint64`
+
+## Completeness
+
+A directory walk answers "what can be reached from the root", which is not the
+same question as "what does this volume hold". An inode unlinked while a process
+still held it open, or one whose parent directory entry was lost, is allocated
+and fully readable but appears in no directory. A tree walk cannot see it, and
+cannot tell you that it failed to.
+
+`EnumerateAllocatedInodes` reads the per-allocation-group inode B+trees — the
+filesystem's own record of which inodes exist — so it returns the complete set
+regardless of reachability. `InodeCompletenessReport` reconciles that set
+against a walk of the tree:
+
+```go
+report, err := volume.InodeCompletenessReport(ctx, libxfs.InodeCompletenessOptions{})
+if err != nil {
+    return err
+}
+
+fmt.Print(report.Summary())
+for _, orphan := range report.Orphans {
+    fmt.Println(orphan.InodeNumber, orphan.Class, orphan.Size)
+    data, _ := volume.ReadFileData(orphan.InodeNumber) // still entirely readable
+    _ = data
+}
+```
+
+Every allocated inode is placed in exactly one of four classes:
+
+| Class            | Meaning                                                                     |
+| ---------------- | --------------------------------------------------------------------------- |
+| `reachable`      | Some path from the root leads to it.                                          |
+| `metadata`       | The filesystem allocated it for itself (realtime bitmap/summary, quota files). Unreachable by design. |
+| `unlinked`       | On an AGI unlinked chain: deleted while a process still had it open. The filesystem itself records the deletion. |
+| `unreferenced`   | Allocated, not metadata, on no chain, and named by no reachable directory. Something was lost. |
+
+`report.Balanced` is the verdict. It is true only when those four add up to what
+the allocation group headers say the volume holds, which is what lets a file
+listing be presented as complete rather than merely as what was found. When it
+is false, `report.Anomalies` says what did not reconcile, and no completeness
+claim should be made.
+
+Three points worth knowing:
+
+- **`metadata` is not a finding.** Treating unreachable as synonymous with
+  deleted would report the quota and realtime inodes as recoverable deleted
+  files on every volume that has them.
+- **`unlinked` outranks inference.** An inode on an AGI chain was deleted, and
+  the filesystem says so. An `unreferenced` inode might have been deleted, or
+  might have lost the directory that named it; the two are not conflated.
+- **The superblock is not the standard.** `sb_icount` and `sb_ifree` are lazily
+  maintained on most filesystems and are only written on a clean unmount, so on
+  an image captured from a running system they are stale. They are compared and
+  reported, but disagreement is judged against `agi_count`/`agi_freecount`,
+  which are updated transactionally. See `Superblock.LazySuperblockCounters()`.
+
+Reconciliation walks every allocation group's inode B+tree, so `Report()` omits
+it unless `ReportOptions.IncludeInodeCompleteness` asks for it. On a volume with
+very many inodes, `WalkInodeChunks` streams instead of materialising the set.
+
+Where an allocation group's inode B+tree cannot be walked at all,
+`InodeEnumerationOptions.BestEffort` falls back to a linear scan for inode
+chunks. That result is labelled `chunk_scan`, and any report built on it is
+marked unbalanced: it is evidence, not proof.
 
 ## Directory Forensics
 
@@ -296,6 +373,8 @@ Available examples:
 - `examples/report`: build structured forensic report output (JSON + summary)
 - `examples/dirscan`: scan a large or damaged directory with best-effort
   recovery, separating verified entries from carved candidates
+- `examples/completeness`: reconcile the walk against every allocated inode and
+  list — and optionally extract — the ones no directory reaches
 
 Run one example:
 
@@ -350,15 +429,30 @@ code with this library, so `tools/corpus/` builds one.
 directory format — short-form, block, leaf and node, each with both
 extent-mapped and b+tree-mapped data forks — plus punched holes, sparse and
 preallocated files, hardlinks, device nodes, 255-byte and non-ASCII names,
-1 KiB/4 KiB/16 KiB geometries, v4 and v4-without-ftype images, one image with a
-directory block deliberately destroyed, and one with a recorded set of entries
-deleted from a live directory.
+1 KiB/4 KiB/16 KiB geometries, v4 and v4-without-ftype images, eight-allocation-
+group and sparse/dense inode-chunk images, one image with a directory block
+deliberately destroyed, one with a recorded set of entries deleted from a live
+directory, and one snapshotted while three files were deleted but still open.
+
+That last case is the only way to get a populated AGI unlinked list: processing
+those chains is part of unmounting, so the image is frozen and copied with the
+file descriptors still held. It is the one image in the corpus containing inodes
+that hold data and that no directory names at all.
 
 `tools/corpus/mkoracle.sh` describes each image twice: once through a read-only
 kernel mount, and once through `xfs_db`, which needs neither a mount nor kernel
 XFS support. The two are checked against each other before either is used to
 judge libxfs. The second oracle is what covers v4 images, which kernels built
 without `CONFIG_XFS_SUPPORT_V4` refuse to mount at all.
+
+Both describe what a walk should find. The inode accounting — `sb_icount`,
+`sb_ifree`, and every allocation group's `agi_count`, `agi_freecount` and
+`agi_unlinked` — answers the different question of how many inodes exist at all,
+and is what the completeness reconciliation is measured against. Where the
+kernel offers `xfs_io -c bulkstat`, that enumeration is captured too: it
+iterates the inode B+trees inside the kernel and is blind to the directory tree,
+which makes it the only external oracle answering the same question
+`EnumerateAllocatedInodes` does.
 
 Building the corpus needs Linux, root and `xfsprogs`:
 
@@ -378,10 +472,15 @@ blocks, and check every file's contents against the kernel's digest.
 
 The corpus itself is not committed, but its conclusions are. `testdata/corpus/`
 holds a manifest per case recording what the oracle determined that image
-contains: total paths, per-directory entry counts, on-disk formats, and digests
-over the exact set of paths, inode numbers, kinds and sizes. They are small,
-reviewable text, so a change to one is a visible change in what the library is
-expected to find.
+contains: total paths, per-directory entry counts, on-disk formats, digests over
+the exact set of paths, inode numbers, kinds and sizes, and the inode accounting
+— `sb_icount`, `sb_ifree`, the per-allocation-group counts, the filesystem's own
+reserved inodes and any unlinked chain heads. They are small, reviewable text,
+so a change to one is a visible change in what the library is expected to find.
+
+The accounting is what makes the completeness claim portable: the corpus tests
+establish it on Linux with root and `xfsprogs`, and these numbers carry the same
+conclusion to a plain `go test` anywhere.
 
 The images those manifests describe are **not** committed — each is a megabyte
 or more of binary. Rebuild them from the corpus with:

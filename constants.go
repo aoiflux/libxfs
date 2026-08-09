@@ -79,6 +79,36 @@ const xfsBigTimeEpochOffsetSeconds = int64(2147483648)
 
 const maxBtreeRecursionDepth = 256
 
+// Work bounds for inode enumeration on a hostile or damaged image.
+//
+// Neither is a format limit. They stop a corrupted tree or a crafted one from
+// turning enumeration into an unbounded read, and are set far above what a real
+// allocation group needs: an inode b-tree covering a full 1 TiB group with 256
+// byte inodes needs a few thousand blocks, and holds a few hundred thousand
+// chunk records.
+const (
+	maxInodeBtreeBlocks    = 1 << 22
+	maxScannedInodeChunks  = 1 << 22
+	inodeChunkScanReadSize = 1 << 20
+
+	// maxScanReadFailures is how many consecutive unreadable spans a chunk scan
+	// tolerates before concluding it has run off the end of the volume rather
+	// than crossed a damaged region. Real damage is localised; an allocation
+	// group that overstates its own size fails every remaining read, and
+	// following that to its claimed end is unbounded work with nothing to find.
+	maxScanReadFailures = 8
+
+	// maxUnlinkedChainLength bounds one AGI unlinked bucket. Real chains are
+	// short: an entry only exists while a process holds a deleted file open.
+	maxUnlinkedChainLength = 1 << 20
+
+	// maxPresizedAllocationGroups bounds how much space is reserved for the
+	// allocation group headers before any of them has been read. A 100 TiB
+	// filesystem has a few hundred groups; this sits well above anything real
+	// and well below what a crafted sb_agcount can ask for.
+	maxPresizedAllocationGroups = 1 << 12
+)
+
 // Extent range flags reported in Extent.RangeFlags.
 const (
 	// ExtentFlagSparse marks a range that reads back as zeros. It covers both

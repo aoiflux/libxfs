@@ -34,6 +34,13 @@ FIXED_TIME="2023-11-14 22:13:20 UTC"
 CASE_NAME=""
 IMAGE_PATH=""
 
+# EXPECT_REPAIR_FINDINGS marks a case whose image is deliberately not something
+# xfs_repair would call clean. Only the orphan case sets it: an inode that was
+# deleted while still open is exactly what xfs_repair exists to reclaim, so it
+# reports one, and requiring a clean report would make the case impossible to
+# build.
+EXPECT_REPAIR_FINDINGS=0
+
 log() { printf '  %s\n' "$*" >&2; }
 die() { printf 'mkcorpus: %s\n' "$*" >&2; exit 1; }
 
@@ -43,7 +50,7 @@ require_root() {
 
 require_tools() {
 	local missing=()
-	for tool in mkfs.xfs xfs_db xfs_info xfs_io setfattr truncate mknod; do
+	for tool in mkfs.xfs xfs_db xfs_info xfs_io xfs_freeze setfattr truncate mknod; do
 		command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 	done
 	[ ${#missing[@]} -eq 0 ] || die "missing tools: ${missing[*]} (apt install xfsprogs attr)"
@@ -65,6 +72,7 @@ begin_case() {
 	rm -rf "$dir"
 	mkdir -p "$dir"
 	IMAGE_PATH="$dir/image.img"
+	EXPECT_REPAIR_FINDINGS=0
 
 	truncate -s "$IMAGE_SIZE" "$IMAGE_PATH"
 	printf '%s\n' "$*" > "$dir/mkfs.args"
@@ -95,9 +103,14 @@ end_case() {
 
 	umount "$MOUNTPOINT"
 
-	# A corpus image that does not pass xfs_repair is not ground truth.
+	# A corpus image that does not pass xfs_repair is not ground truth, except
+	# where the case exists precisely to hold something xfs_repair would clean
+	# up. The report is kept either way, so what it found stays reviewable.
 	if ! xfs_repair -n "$IMAGE_PATH" >"$dir/repair.txt" 2>&1; then
-		die "case $CASE_NAME: xfs_repair -n reported problems (see $dir/repair.txt)"
+		if [ "$EXPECT_REPAIR_FINDINGS" -eq 0 ]; then
+			die "case $CASE_NAME: xfs_repair -n reported problems (see $dir/repair.txt)"
+		fi
+		log "case $CASE_NAME: xfs_repair -n reported the expected findings (see $dir/repair.txt)"
 	fi
 
 	sha256sum "$IMAGE_PATH" | awk '{print $1}' > "$dir/image.sha256"
@@ -504,7 +517,140 @@ case_mixed() {
 	end_case
 }
 
-ALL_CASES="sf block leaf node btree dirblk16k holes files names v4 v4noftype geom1k mixed damaged deleted"
+# Files deleted while a process still holds them open.
+#
+# This is the only case whose image contains inodes that exist, hold data, and
+# are named by no directory at all. Every other kind of deletion leaves either
+# nothing or only carvable remains; here the filesystem itself records, in
+# agi_unlinked, that the file was deleted and is still live. It is the one
+# structure that distinguishes a deletion the filesystem knows about from an
+# inode whose directory entry was merely lost.
+#
+# Building it means never letting the filesystem be unmounted normally, because
+# processing the unlinked list is part of unmounting. The image is snapshotted
+# while frozen, with the file descriptors still open, and that snapshot is what
+# the case keeps.
+case_orphan() {
+	begin_case orphan
+	local dir="$CORPUS_ROOT/$CASE_NAME"
+
+	# Ordinary content, so the case also exercises a normal walk alongside the
+	# inodes that walk cannot reach.
+	mkdir -p "$MOUNTPOINT/live"
+	write_file "$MOUNTPOINT/live/present.txt" 1024
+	fill_dir "$MOUNTPOINT/live/many" f 40
+
+	# Three files of different sizes, so the recovered inodes cover inline,
+	# single-extent and multi-extent data forks.
+	write_file "$MOUNTPOINT/gone-small.txt" 64
+	write_file "$MOUNTPOINT/gone-medium.bin" $((256 * 1024))
+	write_file "$MOUNTPOINT/gone-large.bin" $((4 * 1024 * 1024))
+
+	{
+		stat -c '%i gone-small.txt' "$MOUNTPOINT/gone-small.txt"
+		stat -c '%i gone-medium.bin' "$MOUNTPOINT/gone-medium.bin"
+		stat -c '%i gone-large.bin' "$MOUNTPOINT/gone-large.bin"
+	} > "$dir/unlinked-inodes.txt"
+
+	find "$MOUNTPOINT" -depth -exec touch -h -d "$FIXED_TIME" {} + 2>/dev/null || true
+
+	# The shell holds the descriptors itself. A background process would have to
+	# be signalled and reaped at exactly the right moment; this cannot race.
+	exec 8<"$MOUNTPOINT/gone-small.txt"
+	exec 9<"$MOUNTPOINT/gone-medium.bin"
+	exec 7<"$MOUNTPOINT/gone-large.bin"
+
+	rm -f "$MOUNTPOINT/gone-small.txt" "$MOUNTPOINT/gone-medium.bin" "$MOUNTPOINT/gone-large.bin"
+
+	{
+		printf '# mkfs.xfs: '; mkfs.xfs -V
+		printf '# case: %s\n' "$CASE_NAME"
+		xfs_info "$MOUNTPOINT"
+	} > "$dir/geometry.txt" 2>&1
+
+	# Freezing pushes the log and writes the allocation group headers out, which
+	# is what puts the unlinked chains on disk. Without it the chains would live
+	# only in the log and the snapshot would show nothing.
+	sync
+	xfs_freeze -f "$MOUNTPOINT" || die "case $CASE_NAME: xfs_freeze -f failed"
+	cp --sparse=always "$IMAGE_PATH" "$dir/image.frozen.img"
+	xfs_freeze -u "$MOUNTPOINT" || die "case $CASE_NAME: xfs_freeze -u failed"
+
+	exec 8<&- 9<&- 7<&-
+	umount "$MOUNTPOINT"
+
+	# The snapshot, not the unmounted image: unmounting freed the three inodes.
+	mv -f "$dir/image.frozen.img" "$IMAGE_PATH"
+	EXPECT_REPAIR_FINDINGS=1
+
+	if ! xfs_repair -n "$IMAGE_PATH" >"$dir/repair.txt" 2>&1; then
+		log "case $CASE_NAME: xfs_repair -n reported the expected disconnected inodes"
+	fi
+	sha256sum "$IMAGE_PATH" | awk '{print $1}' > "$dir/image.sha256"
+
+	log "case $CASE_NAME: $(wc -l < "$dir/unlinked-inodes.txt") files deleted while open"
+}
+
+# Sparse and dense inode chunks.
+#
+# With the sparse-inodes feature the four bytes after ir_startino in an inode
+# b-tree record carry a hole mask and two byte-wide counters instead of one
+# 32-bit free count. Nothing in the record distinguishes the layouts: only the
+# superblock feature bit does. A parser that reads the wrong one still produces
+# plausible numbers, which is why both layouts need an image.
+#
+# The fragmentation below is an attempt to make the kernel allocate a chunk that
+# genuinely has holes, by leaving no run of free blocks long enough for a whole
+# one. It is not guaranteed to succeed, and nothing asserts that it did; the
+# oracle records what the image actually contains either way, and the layout
+# coverage is the point.
+case_sparse() {
+	begin_case sparse -i sparse=1
+
+	fill_dir "$MOUNTPOINT/before" f 200
+
+	# Fill the filesystem with single-block files, then remove every other one,
+	# so free space is a sieve rather than a run.
+	fill_dir "$MOUNTPOINT/sieve" s 12000
+	local i
+	for i in $(seq 0 2 11999); do
+		printf '%s/sieve/s%06d\0' "$MOUNTPOINT" "$i"
+	done | xargs -0 rm -f
+
+	fill_dir "$MOUNTPOINT/after" f 2000
+	end_case
+}
+
+# The same shape without the feature, so the classic record layout is covered by
+# an image rather than only by a unit test.
+case_nosparse() {
+	begin_case nosparse -i sparse=0
+	fill_dir "$MOUNTPOINT/plain" f 2000
+	mkdir -p "$MOUNTPOINT/nested"
+	write_file "$MOUNTPOINT/nested/data.bin" $((512 * 1024))
+	end_case
+}
+
+# Several allocation groups.
+#
+# Inode numbers are composed from an allocation group index and an offset within
+# it, so a filesystem with one group never exercises the composition at all, and
+# per-group inode accounting has nothing to disagree about. Eight groups make
+# both real.
+case_manyag() {
+	begin_case manyag -d agcount=8
+
+	# Spread inodes across groups: XFS places a new directory in the group with
+	# the most free space, so top-level directories land in different ones.
+	local i
+	for i in $(seq -w 1 8); do
+		fill_dir "$MOUNTPOINT/g$i" f 300
+		write_file "$MOUNTPOINT/g$i/payload.bin" $((256 * 1024))
+	done
+	end_case
+}
+
+ALL_CASES="sf block leaf node btree dirblk16k holes files names v4 v4noftype geom1k mixed damaged deleted orphan sparse nosparse manyag"
 
 main() {
 	require_root

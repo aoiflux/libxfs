@@ -1,6 +1,9 @@
 package libxfs
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 type Superblock struct {
 	BlockSize                uint32
@@ -25,6 +28,71 @@ type Superblock struct {
 	FeaturesReadOnlyCompat uint32
 	FeaturesIncompat       uint32
 	FeaturesLogIncompat    uint32
+
+	// Icount is sb_icount: the number of inode slots the filesystem has
+	// allocated, counted in chunks rather than individually. Ifree is sb_ifree,
+	// how many of those slots are unused. The difference is the number of
+	// inodes actually in use.
+	//
+	// Both are lazily maintained when LazySuperblockCounters reports true,
+	// which is the default on any filesystem this parser is likely to meet.
+	// The kernel then only writes them out on a clean unmount, so on an image
+	// captured from a running or crashed system they are a hint, not a fact.
+	// [Volume.AllocationGroupInodeInfo] carries the authoritative per-group
+	// counters.
+	Icount uint64
+	Ifree  uint64
+
+	// FeatureFlags2 is sb_features2. FeatureFlags2Backup is sb_bad_features2,
+	// the duplicate the kernel keeps to work around a historical alignment bug.
+	// They are normally identical; a difference means one of the two writes was
+	// lost and is worth reporting.
+	FeatureFlags2       uint32
+	FeatureFlags2Backup uint32
+
+	// SparseInodeAlignment is sb_spino_align, the sparse-inode allocation
+	// granularity in filesystem blocks. It is zero unless the sparse-inodes
+	// feature is enabled.
+	SparseInodeAlignment uint32
+
+	// Inodes the filesystem allocates for its own use. They are counted in
+	// Icount and are perfectly real, but nothing in the directory tree ever
+	// refers to them, so anything reconciling a directory walk against the
+	// allocated set has to account for them separately or report them as
+	// orphans. Each is zero or NULLFSINO when the filesystem has no such inode.
+	RealtimeBitmapInodeNumber  uint64
+	RealtimeSummaryInodeNumber uint64
+	UserQuotaInodeNumber       uint64
+	GroupQuotaInodeNumber      uint64
+	ProjectQuotaInodeNumber    uint64
+}
+
+// MetadataInodeNumbers returns the inodes the filesystem allocated for itself,
+// in ascending order and with absent ones omitted.
+//
+// These exist and are allocated, but no directory entry names them, which makes
+// them the standing exception to "allocated but unreachable means deleted".
+func (s Superblock) MetadataInodeNumbers() []uint64 {
+	candidates := [...]uint64{
+		s.RealtimeBitmapInodeNumber,
+		s.RealtimeSummaryInodeNumber,
+		s.UserQuotaInodeNumber,
+		s.GroupQuotaInodeNumber,
+		s.ProjectQuotaInodeNumber,
+	}
+
+	seen := make(map[uint64]bool, len(candidates))
+	numbers := make([]uint64, 0, len(candidates))
+	for _, inodeNumber := range candidates {
+		if inodeNumber == 0 || inodeNumber == nullInodeNumber || seen[inodeNumber] {
+			continue
+		}
+		seen[inodeNumber] = true
+		numbers = append(numbers, inodeNumber)
+	}
+
+	sort.Slice(numbers, func(i, j int) bool { return numbers[i] < numbers[j] })
+	return numbers
 }
 
 // HasFeatureIncompat reports whether an incompatible feature bit is set.
@@ -44,6 +112,37 @@ func (s Superblock) HasLargeExtentCounts() bool {
 	return s.HasFeatureIncompat(FeatureIncompatLargeExtentCounts)
 }
 
+// HasSparseInodes reports whether inode chunks may be sparsely allocated. It
+// changes the inode b-tree record layout: see [InodeChunk].
+func (s Superblock) HasSparseInodes() bool {
+	return s.HasFeatureIncompat(FeatureIncompatSparseInodes)
+}
+
+// LazySuperblockCounters reports whether Icount and Ifree are lazily
+// maintained, and therefore only accurate as of the last clean unmount.
+func (s Superblock) LazySuperblockCounters() bool {
+	return s.FeatureFlags2&sbFeatures2LazySuperblockCounters != 0
+}
+
+// AllocatedInodes returns the number of inodes in use: sb_icount minus
+// sb_ifree.
+//
+// "Allocated" here means an inode that exists and is owned by something, which
+// is the sense a caller counting recoverable objects wants. It is not
+// sb_icount, which counts allocated inode *slots* including the free ones.
+//
+// The result is zero rather than a wrapped value when Ifree exceeds Icount,
+// which can only happen on an image whose counters are damaged or stale. Use
+// [Superblock.LazySuperblockCounters] to tell whether these numbers are
+// trustworthy at all, and reconcile against the per-allocation-group counters
+// before relying on them.
+func (s Superblock) AllocatedInodes() uint64 {
+	if s.Ifree > s.Icount {
+		return 0
+	}
+	return s.Icount - s.Ifree
+}
+
 // NeedsRepair reports whether the filesystem was marked as requiring repair.
 // Such an image was left in an inconsistent state and its metadata should be
 // treated with suspicion.
@@ -51,11 +150,76 @@ func (s Superblock) NeedsRepair() bool {
 	return s.HasFeatureIncompat(FeatureIncompatNeedsRepair)
 }
 
+// InodeInformation is one allocation group's inode header (xfs_agi).
+//
+// Unlike the superblock counters, Count and FreeCount are updated
+// transactionally with every inode allocation, so they are the authoritative
+// answer to how many inodes an allocation group holds.
 type InodeInformation struct {
 	FormatVersion       uint32
 	InodeBtreeRootBlock uint32
 	InodeBtreeDepth     uint32
 	LastAllocatedChunk  uint32
+
+	// SequenceNumber is agi_seqno, this group's own index. Length is
+	// agi_length, its size in filesystem blocks.
+	SequenceNumber uint32
+	Length         uint32
+
+	// Count is agi_count, the number of inode slots allocated in this group,
+	// and FreeCount is agi_freecount, how many of them are unused.
+	Count     uint32
+	FreeCount uint32
+
+	// LastDirectoryChunk is agi_dirino.
+	LastDirectoryChunk uint32
+
+	// UnlinkedBuckets is agi_unlinked: 64 chain heads, each a relative inode
+	// number or agiNullInode for an empty bucket. A non-empty bucket names an
+	// inode that was unlinked while a process still had it open, which is
+	// direct on-disk evidence of a deleted-but-recoverable file. The chains are
+	// threaded through di_next_unlinked in the inodes themselves.
+	//
+	// A cleanly unmounted filesystem has no unlinked inodes left: the kernel
+	// processes the chains as part of unmounting. A populated list is therefore
+	// a sign the image was captured from a live or crashed system.
+	UnlinkedBuckets [agiUnlinkedBuckets]uint32
+
+	// FreeInodeBtreeRootBlock and FreeInodeBtreeDepth locate the free inode
+	// b-tree (finobt). Both are zero on v4 filesystems and on v5 filesystems
+	// without the finobt feature.
+	FreeInodeBtreeRootBlock uint32
+	FreeInodeBtreeDepth     uint32
+
+	// InodeBtreeBlocks and FreeInodeBtreeBlocks are agi_iblocks and
+	// agi_fblocks, the block counts of the two trees. v5 only.
+	InodeBtreeBlocks     uint32
+	FreeInodeBtreeBlocks uint32
+}
+
+// HasFreeInodeBtree reports whether this allocation group carries a finobt that
+// can be walked as an independent check on the inode b-tree.
+func (i InodeInformation) HasFreeInodeBtree() bool {
+	return i.FreeInodeBtreeRootBlock != 0 && i.FreeInodeBtreeDepth != 0
+}
+
+// HasUnlinkedInodes reports whether any unlinked chain in this allocation group
+// is non-empty.
+func (i InodeInformation) HasUnlinkedInodes() bool {
+	for _, head := range i.UnlinkedBuckets {
+		if head != agiNullInode {
+			return true
+		}
+	}
+	return false
+}
+
+// AllocatedInodes returns the number of inodes in use in this allocation group.
+func (i InodeInformation) AllocatedInodes() uint32 {
+	if i.FreeCount > i.Count {
+		return 0
+	}
+	return i.Count - i.FreeCount
 }
 
 type Inode struct {

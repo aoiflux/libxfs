@@ -1,6 +1,7 @@
 package libxfs
 
 import (
+	"context"
 	"testing"
 )
 
@@ -147,6 +148,120 @@ func FuzzParseExtentList(f *testing.F) {
 				t.Fatalf("block %d: binary search found %+v, linear scan found %+v", probe, *found, *scanned)
 			}
 		}
+	})
+}
+
+// FuzzParseInodeChunkRecord fuzzes the inode b-tree record decoder in both of
+// its layouts.
+//
+// The invariant it pins is the one the enumeration depends on: whatever bytes
+// come in, a slot is never reported as allocated unless it is backed by disk,
+// and the derived counts stay inside the range a chunk can hold. Both matter
+// because the decoded record decides which inode numbers the library claims
+// exist.
+func FuzzParseInodeChunkRecord(f *testing.F) {
+	for _, seed := range [][fixtureInobtRecordSize]byte{
+		classicInobtRecord(0, 0, 0),
+		classicInobtRecord(64, 3, 0b111),
+		sparseInobtRecord(128, 0x00f0, 48, 3, 0x07),
+	} {
+		f.Add(append([]byte(nil), seed[:]...))
+	}
+	f.Add(make([]byte, fixtureInobtRecordSize))
+	f.Add([]byte{})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for _, sparse := range []bool{true, false} {
+			chunk, ok := parseInodeChunkRecord(data, 0, sparse)
+			if !ok {
+				continue
+			}
+
+			if !sparse && chunk.HoleMask != 0 {
+				t.Fatalf("classic decode produced a hole mask: 0x%04x", chunk.HoleMask)
+			}
+			if allocated := chunk.AllocatedCount(); allocated < 0 || allocated > inobtInodesPerChunk {
+				t.Fatalf("allocated count %d is outside a chunk", allocated)
+			}
+
+			for slot := 0; slot < inobtInodesPerChunk; slot++ {
+				if chunk.IsAllocated(slot) && chunk.IsHole(slot) {
+					t.Fatalf("slot %d is reported as both allocated and unbacked", slot)
+				}
+				if chunk.IsFree(slot) && chunk.IsHole(slot) {
+					t.Fatalf("slot %d is reported as both free and unbacked", slot)
+				}
+			}
+
+			// Out-of-range slots must never look like real inodes.
+			for _, slot := range []int{-1, inobtInodesPerChunk, inobtInodesPerChunk + 1} {
+				if chunk.IsAllocated(slot) {
+					t.Fatalf("slot %d is outside the chunk but reported as allocated", slot)
+				}
+			}
+
+			// checkInodeChunkRecord must terminate and never panic; whether it
+			// complains is the caller's business.
+			_ = checkInodeChunkRecord(chunk)
+		}
+	})
+}
+
+// FuzzEnumerateAllocatedInodes fuzzes the whole enumeration path: the inode
+// b-tree walk, the fallback chunk scan, the unlinked chains and the
+// reconciliation that consumes them.
+//
+// These read from the volume rather than from one buffer, so their failure
+// modes are unbounded reads and non-termination rather than a bad parse. The
+// target asserts only that the calls return.
+//
+// The input is a patch — an offset and a run of bytes — applied to a pristine
+// fixture, rather than a whole image. Go's fuzzing engine slows by orders of
+// magnitude as the corpus entry grows, and a 32 KiB entry costs more time in
+// the engine than in the code under test; a small patch reaches the same
+// structures at a useful rate. Both bugs this target found were reached this
+// way.
+func FuzzEnumerateAllocatedInodes(f *testing.F) {
+	pristine := newFixtureImage(5, 0)
+	pristine.addShortFormDirectory(fixtureRootInode, fixtureRootInode, []fixtureEntry{
+		{name: "file", inodeNumber: fixtureFirstInode, fileType: DirEntryFileTypeRegularFile},
+		{name: "sub", inodeNumber: fixtureFirstInode + 1, fileType: DirEntryFileTypeDirectory},
+	})
+	pristine.writeInode(fixtureFirstInode, FileTypeRegularFile|0644, ForkTypeExtents, 16, 0)
+	pristine.addShortFormDirectory(fixtureFirstInode+1, fixtureRootInode, nil)
+
+	// The structures worth reaching: the superblock, the allocation group inode
+	// header, and the inode b-tree root at block 5.
+	f.Add(uint32(0), []byte{0x00})
+	f.Add(uint32(88), []byte{0xff, 0xff, 0xff, 0xff})      // sb_agcount
+	f.Add(uint32(1024+12), []byte{0x0f, 0xff, 0xff, 0xff}) // agi_length
+	f.Add(uint32(1024+20), []byte{0x00, 0x00, 0x00, 0x00}) // agi_root
+	f.Add(uint32(5*fixtureBlockSize), []byte("junk"))
+	f.Add(uint32(5*fixtureBlockSize+56), []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+
+	f.Fuzz(func(t *testing.T, offset uint32, patch []byte) {
+		disk := make([]byte, len(pristine.data))
+		copy(disk, pristine.data)
+
+		at := int(offset) % len(disk)
+		copy(disk[at:], patch)
+
+		volume, err := Open(&mockReaderAt{data: disk})
+		if err != nil {
+			return
+		}
+		defer volume.Close()
+
+		ctx := context.Background()
+		options := InodeEnumerationOptions{BestEffort: true, MaxInodes: 4096, VerifyFreeInodeBtree: true}
+		if _, err := volume.EnumerateAllocatedInodes(ctx, options); err != nil {
+			return
+		}
+		_, _, _ = volume.UnlinkedInodes(ctx)
+		_, _ = volume.InodeCompletenessReport(ctx, InodeCompletenessOptions{
+			Enumeration: options,
+			MaxOrphans:  64,
+		})
 	})
 }
 

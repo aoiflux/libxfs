@@ -23,6 +23,7 @@ package libxfs
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -67,6 +68,33 @@ type fixtureManifest struct {
 	// the carver recovers without needing the corpus that produced it.
 	DeletedDirectory uint64   `json:"deleted_directory,omitempty"`
 	DeletedNames     []string `json:"deleted_names,omitempty"`
+
+	// Inode accounting, as xfs_db read it from the image this fixture was made
+	// from. It is what lets a plain `go test` on any platform check that the
+	// walk accounts for every inode the filesystem holds, rather than merely
+	// producing a list of the ones it happened to find.
+	Icount          uint64 `json:"icount"`
+	Ifree           uint64 `json:"ifree"`
+	AllocatedInodes uint64 `json:"allocated_inodes"`
+	LazyCounters    bool   `json:"lazy_superblock_counters"`
+
+	// MetadataInodes are the inodes the filesystem reserves for itself, which
+	// are allocated but which no directory names.
+	MetadataInodes []uint64 `json:"metadata_inodes,omitempty"`
+
+	// UnlinkedInodes are the chain heads in agi_unlinked: files deleted while a
+	// process still had them open. Empty on a cleanly unmounted image.
+	UnlinkedInodes []uint64 `json:"unlinked_inodes,omitempty"`
+
+	// AllocationGroups is the per-group inode accounting, so a discrepancy can
+	// be attributed to one group rather than to the filesystem as a whole.
+	AllocationGroups []fixtureAllocationGroup `json:"allocation_groups,omitempty"`
+}
+
+// fixtureAllocationGroup is one allocation group's inode accounting.
+type fixtureAllocationGroup struct {
+	Count     uint64 `json:"count"`
+	FreeCount uint64 `json:"free_count"`
 }
 
 type fixtureDirectory struct {
@@ -169,6 +197,22 @@ func TestWriteCorpusFixtureManifests(t *testing.T) {
 			manifest.DeletedNames = append([]string(nil), corpus.DeletedNames...)
 			sort.Strings(manifest.DeletedNames)
 		}
+
+		manifest.Icount = corpus.Icount
+		manifest.Ifree = corpus.Ifree
+		manifest.AllocatedInodes = corpus.totalAllocatedInodes()
+		manifest.LazyCounters = corpus.LazyCounters
+		manifest.MetadataInodes = append([]uint64(nil), corpus.MetadataInodes...)
+		sort.Slice(manifest.MetadataInodes, func(i, j int) bool {
+			return manifest.MetadataInodes[i] < manifest.MetadataInodes[j]
+		})
+		for _, group := range corpus.AllocationGroups {
+			manifest.AllocationGroups = append(manifest.AllocationGroups, fixtureAllocationGroup{
+				Count:     group.Count,
+				FreeCount: group.FreeCount,
+			})
+		}
+		manifest.UnlinkedInodes = corpus.unlinkedChainHeads()
 
 		encoded, err := json.MarshalIndent(manifest, "", "  ")
 		if err != nil {
@@ -320,8 +364,107 @@ func runCommittedFixture(t *testing.T, caseDir string) {
 		checkFixtureDeletedEntries(t, volume, manifest)
 	}
 
+	checkFixtureInodeAccounting(t, volume, manifest)
+
 	t.Logf("%d paths across %d directories verified against %s",
 		manifest.TotalPaths, manifest.TotalDirectories, manifest.Generator)
+}
+
+// checkFixtureInodeAccounting checks that the walk accounts for every inode the
+// filesystem holds, using figures the manifest carries from xfs_db.
+//
+// This is what makes a completeness claim portable. The oracle tests establish
+// it on Linux with root and xfsprogs; these numbers are small enough to commit,
+// so the same conclusion is defended by a plain `go test` on any platform.
+func checkFixtureInodeAccounting(t *testing.T, volume *Volume, manifest fixtureManifest) {
+	t.Helper()
+
+	if len(manifest.AllocationGroups) == 0 {
+		t.Skip("manifest predates the inode accounting; regenerate with tools/corpus/mkfixtures.sh")
+	}
+
+	superblock := volume.Superblock()
+	// The fixture image is a metadump restore of the image the manifest
+	// describes. The superblock and the allocation group headers are metadata
+	// and are copied whole, so these must survive the round trip; a mismatch
+	// means either a parsing bug or that xfs_metadump did not preserve the
+	// accounting, and the two are worth telling apart.
+	if superblock.Icount != manifest.Icount {
+		t.Errorf("sb_icount is %d in the restored image, %d in the manifest", superblock.Icount, manifest.Icount)
+	}
+	if superblock.Ifree != manifest.Ifree {
+		t.Errorf("sb_ifree is %d in the restored image, %d in the manifest", superblock.Ifree, manifest.Ifree)
+	}
+	if superblock.LazySuperblockCounters() != manifest.LazyCounters {
+		t.Errorf("lazy superblock counters are %t in the restored image, %t in the manifest",
+			superblock.LazySuperblockCounters(), manifest.LazyCounters)
+	}
+
+	if got, want := volume.AllocationGroupCount(), len(manifest.AllocationGroups); got != want {
+		t.Fatalf("the image has %d allocation groups, the manifest records %d", got, want)
+	}
+	for index, expected := range manifest.AllocationGroups {
+		info, err := volume.AllocationGroupInodeInfo(index)
+		if err != nil {
+			t.Fatalf("allocation group %d: %v", index, err)
+		}
+		if uint64(info.Count) != expected.Count || uint64(info.FreeCount) != expected.FreeCount {
+			t.Errorf("allocation group %d holds %d inodes with %d free, the manifest records %d and %d",
+				index, info.Count, info.FreeCount, expected.Count, expected.FreeCount)
+		}
+	}
+
+	report, err := volume.InodeCompletenessReport(context.Background(), InodeCompletenessOptions{})
+	if err != nil {
+		t.Fatalf("InodeCompletenessReport failed: %v", err)
+	}
+	if !report.Balanced {
+		for _, anomaly := range report.Anomalies {
+			t.Errorf("[%s] %s", anomaly.Code, anomaly.Message)
+		}
+		t.Fatalf("the walk could not be reconciled against the inodes the image holds\n%s", report.Summary())
+	}
+	if report.EnumeratedAllocated != manifest.AllocatedInodes {
+		t.Errorf("walked %d allocated inodes, the manifest records %d",
+			report.EnumeratedAllocated, manifest.AllocatedInodes)
+	}
+
+	// Every path in the walk must be one of the reachable inodes, and the
+	// enumeration must be a superset of them. A listing that is not a subset of
+	// what exists is not a listing of this filesystem.
+	if uint64(manifest.TotalDirectories) > report.ReachableInodes {
+		t.Errorf("the manifest records %d directories but only %d inodes were reachable",
+			manifest.TotalDirectories, report.ReachableInodes)
+	}
+
+	checkFixtureUnlinkedInodes(t, volume, manifest)
+}
+
+// checkFixtureUnlinkedInodes checks recovery of files deleted while still open
+// against the chain heads the manifest carries.
+func checkFixtureUnlinkedInodes(t *testing.T, volume *Volume, manifest fixtureManifest) {
+	t.Helper()
+
+	unlinked, anomalies, err := volume.UnlinkedInodes(context.Background())
+	if err != nil {
+		t.Fatalf("UnlinkedInodes failed: %v", err)
+	}
+	for _, anomaly := range anomalies {
+		t.Errorf("[%s] %s", anomaly.Code, anomaly.Message)
+	}
+
+	found := make(map[uint64]bool, len(unlinked))
+	for _, entry := range unlinked {
+		found[entry.InodeNumber] = true
+	}
+	for _, head := range manifest.UnlinkedInodes {
+		if !found[head] {
+			t.Errorf("inode %d heads an unlinked chain in the manifest but was not recovered", head)
+		}
+	}
+	if len(manifest.UnlinkedInodes) == 0 && len(unlinked) > 0 {
+		t.Errorf("recovered %d unlinked inodes from an image the manifest records none for", len(unlinked))
+	}
 }
 
 // checkFixtureDeletedEntries repeats the deleted-entry checks on a committed

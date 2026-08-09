@@ -25,7 +25,7 @@ args=("$@")
 if [ ${#args[@]} -eq 0 ]; then
 	# Every corpus-backed test. They all skip without LIBXFS_CORPUS, so the
 	# filter is about keeping the output readable, not about correctness.
-	args=(-run 'TestOracle|TestCorpus|TestWalk|TestDirectoryIndexAgrees|TestSourceFormat|TestHashLookup|TestDamaged' -v)
+	args=(-run 'TestOracle|TestCorpus|TestWalk|TestDirectoryIndexAgrees|TestSourceFormat|TestHashLookup|TestDamaged|TestSuperblockInode|TestAllocationGroup|TestAllocatedInode|TestInodeCompleteness|TestUnlinked|TestDeletedWhileOpen' -v)
 fi
 
 exec env LIBXFS_CORPUS="$CORPUS_ROOT" \

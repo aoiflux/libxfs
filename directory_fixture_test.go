@@ -22,6 +22,13 @@ const (
 
 	fixtureRootInode  = 32
 	fixtureFirstInode = 33
+
+	// Inode accounting values, derived from the format rather than reused from
+	// the parser: one inode b-tree record covers 64 inodes, agi_unlinked is a
+	// 64 entry hash table, and NULLAGINO is all ones.
+	fixtureInodesPerChunk  = 64
+	fixtureUnlinkedBuckets = 64
+	fixtureNullInode       = uint32(0xffffffff)
 )
 
 // Header sizes derived independently from the on-disk struct definitions in
@@ -108,13 +115,32 @@ func newFixtureImage(formatVersion uint8, dirBlockLog uint8) *fixtureImage {
 	sb[124] = fixtureAGBlocksLog
 	sb[192] = dirBlockLog
 
+	// sb_icount and sb_ifree, matching the single fully allocated inode chunk
+	// the b-tree below describes.
+	binary.BigEndian.PutUint64(sb[128:136], fixtureInodesPerChunk)
+	binary.BigEndian.PutUint64(sb[136:144], 0)
+
 	// AGI at sector 2, with the inode b-tree root at block 5.
+	//
+	// Offsets follow xfs_agi: seqno(8) length(12) count(16) root(20) level(24)
+	// freecount(28) newino(32) dirino(36) unlinked(40).
 	agi := 2 * 512
 	copy(sb[agi:agi+4], []byte("XAGI"))
 	binary.BigEndian.PutUint32(sb[agi+4:agi+8], 1)
+	binary.BigEndian.PutUint32(sb[agi+8:agi+12], 0)
+	binary.BigEndian.PutUint32(sb[agi+12:agi+16], fixtureAGBlocks)
+	binary.BigEndian.PutUint32(sb[agi+16:agi+20], fixtureInodesPerChunk)
 	binary.BigEndian.PutUint32(sb[agi+20:agi+24], 5)
 	binary.BigEndian.PutUint32(sb[agi+24:agi+28], 1)
+	binary.BigEndian.PutUint32(sb[agi+28:agi+32], 0)
 	binary.BigEndian.PutUint32(sb[agi+32:agi+36], 0)
+
+	// An empty unlinked bucket holds NULLAGINO, not zero. Leaving the array
+	// zeroed would describe 64 chains that all start at the same inode.
+	for bucket := 0; bucket < fixtureUnlinkedBuckets; bucket++ {
+		at := agi + 40 + bucket*4
+		binary.BigEndian.PutUint32(sb[at:at+4], fixtureNullInode)
+	}
 
 	// Inode b-tree root: one leaf record marking inodes [0, 64) allocated.
 	btree := 5 * fixtureBlockSize
@@ -220,6 +246,17 @@ func (f *fixtureImage) writeInode(inodeNumber uint64, mode uint16, forkType uint
 	}
 	buf[offset+82] = 0
 	buf[offset+83] = 0
+
+	// di_next_unlinked sits immediately after the 96 byte core. An inode that
+	// is not on an unlinked chain holds the NULLAGINO terminator here, and
+	// leaving it zero would make every inode look like a chain member.
+	binary.BigEndian.PutUint32(buf[offset+96:offset+100], fixtureNullInode)
+
+	// v3 inodes record their own number at di_ino, which is what lets an inode
+	// recovered by scanning prove it is not a stale copy of another.
+	if f.inodeVersion == 3 {
+		binary.BigEndian.PutUint64(buf[offset+152:offset+160], inodeNumber)
+	}
 
 	return offset + uint64(f.inodeHeaderSize())
 }

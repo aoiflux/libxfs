@@ -41,6 +41,18 @@ type ReportOptions struct {
 	// VerificationMode controls whether checksum/verification mismatches are
 	// fatal (`strict`) or recorded as anomalies (`best_effort`).
 	VerificationMode VerificationMode
+	// IncludeInodeCompleteness reconciles the walk against every inode the
+	// filesystem has allocated, and reports the ones no directory reaches.
+	//
+	// It is off by default because it walks every allocation group's inode
+	// b-tree, which a caller who only wants a file listing should not pay for.
+	// Turn it on to be able to say the listing is complete, and to surface
+	// deleted-but-open and orphaned files, which no tree walk can find.
+	IncludeInodeCompleteness bool
+	// InodeCompleteness tunes that reconciliation. Its RootPath is ignored in
+	// favour of ReportOptions.RootPath, and its MaxWalkEntries in favour of
+	// MaxEntries, so that both walks describe the same thing.
+	InodeCompleteness InodeCompletenessOptions
 	// Concurrency optionally analyses discovered inodes in parallel. The
 	// zero value is sequential. Output is identical regardless of the
 	// worker count.
@@ -136,7 +148,11 @@ type XFSReport struct {
 	Volume             VolumeIntegrityReport     `json:"volume"`
 	Files              []InodeForensicReport     `json:"files"`
 	DirectoryArtifacts []DirectoryArtifactReport `json:"directory_artifacts,omitempty"`
-	Anomalies          []ReportAnomaly           `json:"anomalies,omitempty"`
+	// Completeness is present when ReportOptions.IncludeInodeCompleteness asked
+	// for it. It is what turns Files from a list of what was found into a list
+	// with evidence that nothing else exists.
+	Completeness *InodeCompletenessReport `json:"completeness,omitempty"`
+	Anomalies    []ReportAnomaly          `json:"anomalies,omitempty"`
 }
 
 // Summary returns a human-readable summary of the report.
@@ -178,6 +194,23 @@ func (r *XFSReport) Summary() string {
 	fmt.Fprintf(&b, "Directory artifact reports: %d (deleted=%d carved=%d)\n", len(r.DirectoryArtifacts), deletedRecords, carvedRecords)
 	fmt.Fprintf(&b, "Volume anomalies: %d\n", len(r.Volume.Anomalies))
 	fmt.Fprintf(&b, "Report anomalies: %d\n", len(r.Anomalies))
+
+	if r.Completeness != nil {
+		completeness := r.Completeness
+		verdict := "incomplete"
+		if completeness.Balanced {
+			verdict = "complete"
+		}
+		fmt.Fprintf(&b, "Inode completeness: %s (%d allocated = %d reachable + %d metadata + %d unlinked + %d unreferenced)\n",
+			verdict,
+			completeness.EnumeratedAllocated,
+			completeness.ReachableInodes,
+			completeness.MetadataInodes,
+			completeness.UnlinkedInodes,
+			completeness.UnreferencedInodes,
+		)
+		fmt.Fprintf(&b, "Unreachable inodes reported: %d\n", len(completeness.Orphans))
+	}
 	return b.String()
 }
 
@@ -561,6 +594,26 @@ func (v *Volume) ReportWithContext(ctx context.Context, options ReportOptions) (
 		}
 		return report.DirectoryArtifacts[i].Path < report.DirectoryArtifacts[j].Path
 	})
+
+	if options.IncludeInodeCompleteness {
+		completenessOptions := options.InodeCompleteness
+		completenessOptions.RootPath = rootPath
+		completenessOptions.MaxWalkEntries = options.MaxEntries
+
+		completeness, completenessErr := v.InodeCompletenessReport(ctx, completenessOptions)
+		if completenessErr != nil {
+			if mode == VerificationModeStrict {
+				return nil, completenessErr
+			}
+			report.Anomalies = append(report.Anomalies, ReportAnomaly{
+				Code: "INODE_COMPLETENESS_FAILED", Severity: SeverityHigh,
+				Message: completenessErr.Error(),
+			})
+		} else {
+			report.Completeness = &completeness
+			report.Provenance.Coverage = append(report.Provenance.Coverage, "inode_btree_reconciliation")
+		}
+	}
 
 	return report, nil
 }

@@ -8,11 +8,17 @@
 #       The kernel's own XFS implementation, read through a read-only loop
 #       mount. Authoritative, but needs root and XFS support in the kernel.
 #
-#   Oracle B (ncheck.txt, dirinfo.txt, sb.txt)
+#   Oracle B (ncheck.txt, dirinfo.txt, sb.txt, agi.txt)
 #       xfs_db reading the image directly. Needs neither a mount nor kernel
 #       XFS support, and is a genuinely separate implementation, so agreement
 #       between A and B is real evidence rather than one program agreeing with
 #       itself.
+#
+# Both describe what a directory walk should find. The inode accounting in
+# sb.txt and agi.txt answers a different question -- how many inodes exist at
+# all, whether or not any directory names them -- which is what makes it
+# possible to say a walk was complete rather than merely plausible. Where the
+# kernel offers bulkstat, that set is captured too.
 #
 # Raw tool output is stored verbatim and parsed in Go. Reformatting it here
 # would mean quoting arbitrary filenames in shell, and the corpus deliberately
@@ -71,6 +77,7 @@ oracle_a() {
 	fi
 
 	"$ORACLE_BIN" -root "$MOUNTPOINT" > "$dir/oracle-mount.ndjson"
+	oracle_bulkstat "$dir"
 	umount "$MOUNTPOINT"
 	log "$(basename "$dir"): Oracle A wrote $(wc -l < "$dir/oracle-mount.ndjson") records"
 }
@@ -80,11 +87,20 @@ oracle_b() {
 	local dir="$1"
 	local image="$dir/image.img"
 
+	# icount and ifree are the filesystem's own count of how many inodes it
+	# holds. features2 says whether they are lazily maintained, and therefore
+	# whether a disagreement with the allocation groups is expected on an image
+	# that was not cleanly unmounted. The inode numbers the filesystem reserves
+	# for itself are read too: they are allocated but no directory names them,
+	# so anything reconciling a directory walk against the inode count has to
+	# account for them or report them as orphans.
 	xfs_db -r -c "sb 0" \
-		-c "p rootino blocksize dirblklog inodesize versionnum agcount" \
+		-c "p rootino blocksize dirblklog inodesize versionnum agcount agblklog inopblog icount ifree features2 rbmino rsumino uquotino gquotino pquotino" \
 		"$image" > "$dir/sb.txt" 2>&1
 
 	xfs_db -r -c "blockget -n" -c "ncheck" "$image" > "$dir/ncheck.txt" 2>"$dir/ncheck.err"
+
+	oracle_agi "$dir" "$image"
 
 	# Directory inodes are exactly those ncheck names with a trailing "/.",
 	# plus the root, which ncheck never lists because it has no parent entry.
@@ -112,6 +128,53 @@ oracle_b() {
 	} > "$dir/dirinfo.txt"
 
 	log "$(basename "$dir"): Oracle B wrote $(grep -c '^## ino' "$dir/dirinfo.txt") directories, $(wc -l < "$dir/ncheck.txt") named inodes"
+}
+
+# oracle_agi dumps every allocation group's inode header.
+#
+# agi_count and agi_freecount are the authoritative inode accounting: unlike the
+# superblock's icount and ifree they are updated with every allocation, so they
+# stay correct on an image taken from a running system. Their sum is what a
+# walk of the inode b-trees has to reproduce.
+#
+# agi_unlinked is dumped separately because it is the only place the filesystem
+# records that a file was deleted while still open.
+oracle_agi() {
+	local dir="$1" image="$2"
+	local agcount ag
+
+	agcount="$(awk -F'= *' '/^agcount/ {print $2}' "$dir/sb.txt" | tr -d ' ')"
+	[ -n "$agcount" ] || die "could not read agcount from $dir/sb.txt"
+
+	{
+		for ((ag = 0; ag < agcount; ag++)); do
+			printf '## ag %s\n' "$ag"
+			xfs_db -r -c "agi $ag" \
+				-c "p seqno length count root level freecount newino" \
+				"$image" 2>&1
+			xfs_db -r -c "agi $ag" -c "p unlinked" "$image" 2>&1
+		done
+	} > "$dir/agi.txt"
+
+	log "$(basename "$dir"): Oracle B wrote inode headers for $agcount allocation groups"
+}
+
+# oracle_bulkstat asks the kernel to enumerate every inode in use.
+#
+# This is the one oracle that answers the question a directory walk cannot:
+# bulkstat iterates the inode b-trees inside the kernel, so it returns inodes
+# no directory refers to, including files deleted while still open. It needs a
+# mount, and the command has not always existed, so its absence is recorded
+# rather than treated as a failure.
+oracle_bulkstat() {
+	local dir="$1"
+
+	if ! xfs_io -r -c "bulkstat" "$MOUNTPOINT" > "$dir/bulkstat.txt" 2>"$dir/bulkstat.err"; then
+		log "$(basename "$dir"): bulkstat unavailable, allocated-inode set left to xfs_db"
+		rm -f "$dir/bulkstat.txt"
+		return 0
+	fi
+	log "$(basename "$dir"): bulkstat wrote $(wc -l < "$dir/bulkstat.txt") lines"
 }
 
 # dump_inode prints the mapping format and the full logical block map of one
