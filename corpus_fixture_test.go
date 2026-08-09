@@ -89,6 +89,14 @@ type fixtureManifest struct {
 	// AllocationGroups is the per-group inode accounting, so a discrepancy can
 	// be attributed to one group rather than to the filesystem as a whole.
 	AllocationGroups []fixtureAllocationGroup `json:"allocation_groups,omitempty"`
+
+	// The four classes every allocated inode falls into, as the oracle
+	// determined them. The total alone is not enough: a regression that moved
+	// inodes between classes while leaving the sum right would reconcile
+	// perfectly and still be reporting live files as deleted.
+	ReachableInodes    uint64 `json:"reachable_inodes"`
+	UnlinkedInodeCount uint64 `json:"unlinked_inode_count"`
+	UnreferencedInodes uint64 `json:"unreferenced_inodes"`
 }
 
 // fixtureAllocationGroup is one allocation group's inode accounting.
@@ -213,6 +221,22 @@ func TestWriteCorpusFixtureManifests(t *testing.T) {
 			})
 		}
 		manifest.UnlinkedInodes = corpus.unlinkedChainHeads()
+
+		// Derived from the oracle alone. The reachable set is the distinct
+		// inodes xfs_db can name from the directory tree; the deleted-while-open
+		// set was recorded by the corpus builder as it unlinked them; the
+		// filesystem's own inodes come from the superblock. What is left over is
+		// unreferenced.
+		manifest.ReachableInodes = uint64(corpus.distinctNamedInodes())
+		manifest.UnlinkedInodeCount = uint64(len(corpus.DeletedWhileOpen))
+		accountedFor := manifest.ReachableInodes +
+			uint64(len(manifest.MetadataInodes)) +
+			manifest.UnlinkedInodeCount
+		if manifest.AllocatedInodes < accountedFor {
+			t.Fatalf("case %s: the oracle names %d inodes but says only %d are allocated",
+				corpus.Name, accountedFor, manifest.AllocatedInodes)
+		}
+		manifest.UnreferencedInodes = manifest.AllocatedInodes - accountedFor
 
 		encoded, err := json.MarshalIndent(manifest, "", "  ")
 		if err != nil {
@@ -429,12 +453,23 @@ func checkFixtureInodeAccounting(t *testing.T, volume *Volume, manifest fixtureM
 			report.EnumeratedAllocated, manifest.AllocatedInodes)
 	}
 
-	// Every path in the walk must be one of the reachable inodes, and the
-	// enumeration must be a superset of them. A listing that is not a subset of
-	// what exists is not a listing of this filesystem.
-	if uint64(manifest.TotalDirectories) > report.ReachableInodes {
-		t.Errorf("the manifest records %d directories but only %d inodes were reachable",
-			manifest.TotalDirectories, report.ReachableInodes)
+	// Each class separately, not just the total. A total that reconciles while
+	// inodes have moved between classes is the failure that matters most: it
+	// would present live files as deleted, or hide deleted ones among the live.
+	for _, class := range []struct {
+		name     string
+		got      uint64
+		expected uint64
+	}{
+		{"reachable", report.ReachableInodes, manifest.ReachableInodes},
+		{"filesystem metadata", report.MetadataInodes, uint64(len(manifest.MetadataInodes))},
+		{"deleted while open", report.UnlinkedInodes, manifest.UnlinkedInodeCount},
+		{"unreferenced", report.UnreferencedInodes, manifest.UnreferencedInodes},
+	} {
+		if class.got != class.expected {
+			t.Errorf("%s inodes: the walk classified %d, the manifest records %d",
+				class.name, class.got, class.expected)
+		}
 	}
 
 	checkFixtureUnlinkedInodes(t, volume, manifest)

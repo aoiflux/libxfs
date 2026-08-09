@@ -185,6 +185,20 @@ func (c corpusCase) unlinkedChainHeads() []uint64 {
 	return heads
 }
 
+// distinctNamedInodes counts the inodes xfs_db can reach from the directory
+// tree, each once however many names it has.
+//
+// A hardlinked file is one inode under several paths, so counting paths would
+// overstate the reachable set and make any reconciliation built on it wrong by
+// the number of extra links.
+func (c corpusCase) distinctNamedInodes() int {
+	distinct := make(map[uint64]bool, len(c.NcheckPaths))
+	for _, inodeNumber := range c.NcheckPaths {
+		distinct[inodeNumber] = true
+	}
+	return len(distinct)
+}
+
 // hasUnlinkedInodes reports whether any allocation group has a non-empty
 // unlinked chain, meaning the image holds files deleted while still open.
 func (c corpusCase) hasUnlinkedInodes() bool {

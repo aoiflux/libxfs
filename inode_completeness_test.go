@@ -153,6 +153,81 @@ func TestCompletenessFindsUnreferencedInode(t *testing.T) {
 	}
 }
 
+// TestEnumeratedSetIsSupersetOfReachable pins the containment the whole
+// reconciliation rests on: everything a walk can reach must be something the
+// inode b-tree names.
+//
+// If it were not, the difference between the two sets would no longer be
+// "inodes the walk missed" — it could equally be inodes the walk invented, and
+// the orphan list would mean nothing.
+func TestEnumeratedSetIsSupersetOfReachable(t *testing.T) {
+	const (
+		fileInode      = fixtureFirstInode
+		directoryInode = fixtureFirstInode + 1
+		nestedInode    = fixtureFirstInode + 2
+		hiddenInode    = fixtureFirstInode + 3
+	)
+
+	image := completenessFixture(t, []uint64{
+		fixtureRootInode, fileInode, directoryInode, nestedInode, hiddenInode,
+	})
+	image.addShortFormDirectory(fixtureRootInode, fixtureRootInode, []fixtureEntry{
+		{name: "file", inodeNumber: fileInode, fileType: DirEntryFileTypeRegularFile},
+		{name: "dir", inodeNumber: directoryInode, fileType: DirEntryFileTypeDirectory},
+	})
+	image.addShortFormDirectory(directoryInode, fixtureRootInode, []fixtureEntry{
+		{name: "nested", inodeNumber: nestedInode, fileType: DirEntryFileTypeRegularFile},
+	})
+	image.writeInode(fileInode, FileTypeRegularFile|0644, ForkTypeExtents, 5, 0)
+	image.writeInode(nestedInode, FileTypeRegularFile|0644, ForkTypeExtents, 6, 0)
+	image.writeInode(hiddenInode, FileTypeRegularFile|0644, ForkTypeExtents, 7, 0)
+
+	volume := image.open(t)
+	defer volume.Close()
+
+	result := enumerateFixture(t, volume, InodeEnumerationOptions{})
+	allocated := make(map[uint64]bool, len(result.Inodes))
+	for _, inodeNumber := range result.Inodes {
+		allocated[inodeNumber] = true
+	}
+
+	// Walk the tree independently of the report and check every inode it
+	// produces, including the ones only named by a directory entry.
+	reached := []uint64{fixtureRootInode}
+	for _, directoryNumber := range []uint64{fixtureRootInode, directoryInode} {
+		entries, err := volume.ListDirectoryEntries(directoryNumber)
+		if err != nil {
+			t.Fatalf("listing inode %d: %v", directoryNumber, err)
+		}
+		for _, entry := range entries {
+			if entry.Name != "." && entry.Name != ".." {
+				reached = append(reached, entry.InodeNumber)
+			}
+		}
+	}
+
+	for _, inodeNumber := range reached {
+		if !allocated[inodeNumber] {
+			t.Errorf("inode %d is reachable from the root but was not enumerated as allocated", inodeNumber)
+		}
+	}
+	if len(result.Inodes) <= len(reached) {
+		t.Errorf("enumerated %d inodes against %d reachable; the fixture's unreachable inode is missing",
+			len(result.Inodes), len(reached))
+	}
+
+	report := completenessReport(t, volume, InodeCompletenessOptions{})
+	if !report.Balanced {
+		t.Fatalf("report not balanced: %+v", report.Anomalies)
+	}
+	if got, want := report.ReachableInodes, uint64(4); got != want {
+		t.Errorf("reachable = %d, want %d", got, want)
+	}
+	if got, want := report.UnreferencedInodes, uint64(1); got != want {
+		t.Errorf("unreferenced = %d, want %d", got, want)
+	}
+}
+
 // TestCompletenessDoesNotReportMetadataInodesAsOrphans guards the false
 // positive that would otherwise appear on every quota-enabled or realtime
 // filesystem: inodes the filesystem allocates for itself are unreachable by

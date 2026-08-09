@@ -1,6 +1,7 @@
 package libxfs
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -369,4 +370,108 @@ func TestImageReportGeneration(t *testing.T) {
 	}
 	t.Logf("reported %d inodes, %d directory artifacts",
 		len(report.Files), len(report.DirectoryArtifacts))
+}
+
+// TestImageWalkIsComplete is the conformance test that answers the question a
+// walk cannot answer about itself.
+//
+// Pointing LIBXFS_TEST_IMAGE at an acquired image and running this says whether
+// the file listing that image produces is the whole filesystem, and if not,
+// exactly how many inodes are missing from it and why. It needs no mount, no
+// root and no xfsprogs: the evidence is the image's own inode accounting, which
+// is maintained in three places independently of each other.
+func TestImageWalkIsComplete(t *testing.T) {
+	volume := openConformanceImage(t)
+
+	report, err := volume.InodeCompletenessReport(context.Background(), InodeCompletenessOptions{})
+	if err != nil {
+		t.Fatalf("InodeCompletenessReport failed: %v", err)
+	}
+
+	t.Log("\n" + report.Summary())
+
+	for _, anomaly := range report.Anomalies {
+		// A lazily maintained superblock counter that disagrees is the normal
+		// state of an image captured from a running system, and says nothing
+		// about the walk.
+		if anomaly.Code == "SUPERBLOCK_COUNTERS_STALE" {
+			t.Logf("[%s] %s", anomaly.Code, anomaly.Message)
+			continue
+		}
+		t.Errorf("[%s] %s", anomaly.Code, anomaly.Message)
+	}
+
+	if !report.Balanced {
+		t.Fatalf("the walk of this image cannot be reconciled against the %d inodes it holds; "+
+			"the file listing it produces is not the whole filesystem",
+			report.EnumeratedAllocated)
+	}
+
+	// The listing is complete. Say what it consists of, because "complete" with
+	// unreachable inodes in it is a different finding from "complete" without.
+	t.Logf("walk is complete: %d allocated inodes = %d reachable + %d filesystem metadata + "+
+		"%d deleted-while-open + %d unreferenced",
+		report.EnumeratedAllocated, report.ReachableInodes, report.MetadataInodes,
+		report.UnlinkedInodes, report.UnreferencedInodes)
+
+	for _, orphan := range report.Orphans {
+		t.Logf("unreachable: inode %d %s %s %d bytes links=%d",
+			orphan.InodeNumber, orphan.Class, orphan.Type, orphan.Size, orphan.NumberOfLinks)
+	}
+}
+
+// TestImageAllocatedInodesContainEveryWalkedInode checks the superset property
+// on a real image: the inode b-trees must name every inode the walk reached.
+//
+// A walk that reaches an inode the filesystem considers free means the two
+// structures disagree, and nothing built on either can be trusted until that is
+// explained.
+func TestImageAllocatedInodesContainEveryWalkedInode(t *testing.T) {
+	volume := openConformanceImage(t)
+
+	result, err := volume.EnumerateAllocatedInodes(context.Background(), InodeEnumerationOptions{
+		VerifyFreeInodeBtree: true,
+	})
+	if err != nil {
+		t.Fatalf("EnumerateAllocatedInodes failed: %v", err)
+	}
+	if result.Source != InodeSourceInodeBtree {
+		t.Errorf("enumeration fell back to %q; the inode b-trees could not be walked", result.Source)
+	}
+	for _, anomaly := range result.Anomalies {
+		t.Errorf("[%s] %s", anomaly.Code, anomaly.Message)
+	}
+
+	allocated := make(map[uint64]bool, len(result.Inodes))
+	for _, inodeNumber := range result.Inodes {
+		allocated[inodeNumber] = true
+	}
+
+	walked := 0
+	for _, directory := range walkImageDirectories(t, volume) {
+		if !allocated[directory.inode] {
+			t.Errorf("directory %s (inode %d) was walked but the inode b-tree does not allocate it",
+				directory.path, directory.inode)
+		}
+		walked++
+
+		entries, err := volume.ListDirectoryEntries(directory.inode)
+		if err != nil {
+			t.Errorf("listing %s: %v", directory.path, err)
+			continue
+		}
+		for _, entry := range entries {
+			if entry.Name == "." || entry.Name == ".." {
+				continue
+			}
+			if !allocated[entry.InodeNumber] {
+				t.Errorf("%s/%s (inode %d) is named by a directory but the inode b-tree does not allocate it",
+					directory.path, entry.Name, entry.InodeNumber)
+			}
+			walked++
+		}
+	}
+
+	t.Logf("%d walked references all lie inside the %d allocated inodes",
+		walked, len(result.Inodes))
 }

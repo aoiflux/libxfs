@@ -415,6 +415,16 @@ an image is supplied:
 LIBXFS_TEST_IMAGE=/path/to/xfs.dd go test ./...
 ```
 
+Among them, `TestImageWalkIsComplete` reconciles that image's directory walk
+against its own inode accounting and reports whether the file listing is the
+whole filesystem — and if not, how many inodes are missing from it and why. It
+needs no mount, no root and no `xfsprogs`, so it is the quickest way to put a
+number on an acquired image:
+
+```bash
+LIBXFS_TEST_IMAGE=/path/to/image.dd go test -run TestImageWalkIsComplete -v .
+```
+
 Synthetic fixtures only prove the parser agrees with its author's reading of the
 format. Testing against an image from `mkfs.xfs` is what catches a
 misunderstanding shared by both the parser and its fixtures.
@@ -475,8 +485,13 @@ holds a manifest per case recording what the oracle determined that image
 contains: total paths, per-directory entry counts, on-disk formats, digests over
 the exact set of paths, inode numbers, kinds and sizes, and the inode accounting
 — `sb_icount`, `sb_ifree`, the per-allocation-group counts, the filesystem's own
-reserved inodes and any unlinked chain heads. They are small, reviewable text,
-so a change to one is a visible change in what the library is expected to find.
+reserved inodes, any unlinked chain heads, and how many inodes fall into each of
+the four completeness classes. They are small, reviewable text, so a change to
+one is a visible change in what the library is expected to find.
+
+The per-class counts are checked separately from the total on purpose. A
+regression that moved inodes between classes while leaving the sum correct would
+reconcile perfectly and still be presenting live files as deleted.
 
 The accounting is what makes the completeness claim portable: the corpus tests
 establish it on Linux with root and `xfsprogs`, and these numbers carry the same
