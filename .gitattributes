@@ -1,0 +1,19 @@
+# Git for Windows checks text files out as CRLF by default. That is invisible
+# for source, but two things here are read as bytes rather than as lines, and
+# the conversion silently changes them on a Windows checkout and nowhere else.
+
+# report_walk_golden.json is compared byte for byte against a report marshalled
+# with LF, so a CRLF checkout fails every line of the comparison.
+testdata/report_walk_golden.json text eol=lf
+
+# The fuzz corpus is parsed by the testing package's own strict reader, and the
+# corpus manifests are the committed expectations the fixtures are checked
+# against.
+testdata/fuzz/** text eol=lf
+testdata/corpus/**/manifest.json text eol=lf
+
+# These run under Linux and WSL, where a CRLF shebang line is not a shebang.
+*.sh text eol=lf
+
+# The corpus images are gzip, not text. Never convert them.
+*.img.gz binary

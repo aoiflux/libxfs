@@ -1,6 +1,7 @@
 package libxfs
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -107,6 +108,15 @@ func walkGoldenReport(t *testing.T, volume *Volume) []byte {
 	return append(out, '\n')
 }
 
+// stripCarriageReturns makes the comparison independent of how the golden
+// file happened to land on disk. The report is always marshalled with LF,
+// but Git for Windows checks text out as CRLF by default, which rewrites
+// every line of the committed file on a Windows clone. .gitattributes pins
+// the file to LF for fresh checkouts; this covers clones predating it.
+func stripCarriageReturns(data []byte) []byte {
+	return bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+}
+
 // TestReportWalkGolden is the gate on any change to inode discovery.
 func TestReportWalkGolden(t *testing.T) {
 	volume := newWalkFixtureTree(t).open(t)
@@ -130,7 +140,7 @@ func TestReportWalkGolden(t *testing.T) {
 		t.Fatalf("reading %s failed (%v); regenerate it with %s set",
 			walkGoldenPath, err, fixtureWriteEnvVar)
 	}
-	if string(got) != string(want) {
+	if string(stripCarriageReturns(got)) != string(stripCarriageReturns(want)) {
 		t.Fatalf("report output changed.\nRead the difference before regenerating with %s set.\n"+
 			"--- want ---\n%s\n--- got ---\n%s", fixtureWriteEnvVar, want, got)
 	}
