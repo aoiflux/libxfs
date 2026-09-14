@@ -586,6 +586,16 @@ sudo apt install xfsprogs attr
 sudo bash tools/corpus/mkcorpus.sh
 sudo bash tools/corpus/mkoracle.sh
 bash tools/corpus/runtests.sh
+sudo bash tools/corpus/mkfixtures.sh
+```
+
+`mkfixtures.sh` runs last and only once the oracle tests have passed, because
+what it commits is their verdict. On Windows the whole sequence runs under
+WSL2, whose kernel has XFS built in. `sudo` there wants a password no scripted
+run can answer, so reach for root directly instead:
+
+```powershell
+wsl -d ubuntu -u root -- bash /mnt/c/path/to/libxfs/tools/corpus/mkcorpus.sh
 ```
 
 The tests compare the walk against the oracle path by path and directory by

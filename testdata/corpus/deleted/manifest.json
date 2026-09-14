@@ -111,5 +111,34 @@
     "f337",
     "f338",
     "f339"
-  ]
+  ],
+  "icount": 704,
+  "ifree": 178,
+  "allocated_inodes": 526,
+  "lazy_superblock_counters": true,
+  "metadata_inodes": [
+    129,
+    130
+  ],
+  "allocation_groups": [
+    {
+      "count": 640,
+      "free_count": 116
+    },
+    {
+      "count": 64,
+      "free_count": 62
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    }
+  ],
+  "reachable_inodes": 524,
+  "unlinked_inode_count": 0,
+  "unreferenced_inodes": 0
 }

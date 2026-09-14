@@ -1,0 +1,49 @@
+{
+  "case": "dirtylog",
+  "generator": "mkfs.xfs version 6.6.0",
+  "oracle_used": "kernel mount and xfs_db",
+  "block_size": 4096,
+  "directory_block_size": 4096,
+  "root_inode": 128,
+  "total_paths": 72,
+  "total_directories": 1,
+  "path_set_sha256": "e6351a523c721ff7c5a765885c635e99d13a2c199377e5163f6ab7d60eec115d",
+  "attribute_set_sha256": "a03b765e487bd21452f472989c09096d432065ed841ff7d1f26c6b7805b8b98d",
+  "directories": [
+    {
+      "path": "/",
+      "inode": 128,
+      "source_format": "short_form",
+      "entries": 1
+    }
+  ],
+  "icount": 320,
+  "ifree": 246,
+  "allocated_inodes": 74,
+  "lazy_superblock_counters": true,
+  "metadata_inodes": [
+    129,
+    130
+  ],
+  "allocation_groups": [
+    {
+      "count": 64,
+      "free_count": 59
+    },
+    {
+      "count": 64,
+      "free_count": 62
+    },
+    {
+      "count": 64,
+      "free_count": 62
+    },
+    {
+      "count": 128,
+      "free_count": 63
+    }
+  ],
+  "reachable_inodes": 72,
+  "unlinked_inode_count": 0,
+  "unreferenced_inodes": 0
+}

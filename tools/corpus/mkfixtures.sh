@@ -35,8 +35,22 @@ SKIP_CASES="damaged"
 # having no committed fixture for the one structure that records a deletion.
 EXPECT_REPAIR_FINDINGS_CASES="orphan"
 
+# Cases whose image carries a log with records still in it. xfs_repair -n
+# refuses to vouch for a filesystem whose log it has not replayed and exits
+# non-zero saying so, which is the state these cases exist to capture rather
+# than a fault in the restore. xfs_metadump copies the log across, so the
+# fixture keeps the records; what is required below is that specific alert,
+# so that a restore which broke something else still fails here.
+EXPECT_DIRTY_LOG_CASES="dirtylog logbuf256k"
+
 log() { printf '  %s\n' "$*" >&2; }
 die() { printf 'mkfixtures: %s\n' "$*" >&2; exit 1; }
+
+# in_list reports whether a case name appears in a space-separated list.
+in_list() {
+	case " $2 " in *" $1 "*) return 0 ;; esac
+	return 1
+}
 
 command -v xfs_metadump >/dev/null 2>&1 || die "xfs_metadump not found (apt install xfsprogs)"
 command -v xfs_mdrestore >/dev/null 2>&1 || die "xfs_mdrestore not found"
@@ -58,12 +72,10 @@ built=0
 for name in "${names[@]}"; do
 	image="$CORPUS_ROOT/$name/image.img"
 	[ -f "$image" ] || continue
-	case " $SKIP_CASES " in
-		*" $name "*)
-			log "$name: skipped (no committed fixture for this case)"
-			continue
-			;;
-	esac
+	if in_list "$name" "$SKIP_CASES"; then
+		log "$name: skipped (no committed fixture for this case)"
+		continue
+	fi
 
 	target="$FIXTURE_ROOT/$name"
 	mkdir -p "$target"
@@ -85,14 +97,15 @@ for name in "${names[@]}"; do
 	# The restored image must still be a valid filesystem, or the fixture is
 	# testing the restore rather than the parser.
 	if ! xfs_repair -n "$WORK/$name.img" >"$WORK/$name.repair" 2>&1; then
-		case " $EXPECT_REPAIR_FINDINGS_CASES " in
-			*" $name "*)
-				log "$name: xfs_repair -n reported the expected findings"
-				;;
-			*)
-				die "$name: restored image does not pass xfs_repair (see $WORK/$name.repair)"
-				;;
-		esac
+		if in_list "$name" "$EXPECT_DIRTY_LOG_CASES"; then
+			grep -q "valuable metadata changes in a log" "$WORK/$name.repair" \
+				|| die "$name: xfs_repair -n failed for some reason other than the unreplayed log (see $WORK/$name.repair)"
+			log "$name: xfs_repair -n confirms the restored image kept the unreplayed log"
+		elif in_list "$name" "$EXPECT_REPAIR_FINDINGS_CASES"; then
+			log "$name: xfs_repair -n reported the expected findings"
+		else
+			die "$name: restored image does not pass xfs_repair (see $WORK/$name.repair)"
+		fi
 	fi
 
 	gzip -9 -c "$WORK/$name.img" > "$target/image.img.gz"

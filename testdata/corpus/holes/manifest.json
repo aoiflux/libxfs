@@ -22,5 +22,34 @@
       "source_format": "node",
       "entries": 349
     }
-  ]
+  ],
+  "icount": 448,
+  "ifree": 95,
+  "allocated_inodes": 353,
+  "lazy_superblock_counters": true,
+  "metadata_inodes": [
+    129,
+    130
+  ],
+  "allocation_groups": [
+    {
+      "count": 448,
+      "free_count": 95
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    }
+  ],
+  "reachable_inodes": 351,
+  "unlinked_inode_count": 0,
+  "unreferenced_inodes": 0
 }

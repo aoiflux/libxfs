@@ -1,0 +1,54 @@
+{
+  "case": "orphan",
+  "generator": "mkfs.xfs version 6.6.0",
+  "oracle_used": "kernel mount and xfs_db",
+  "block_size": 4096,
+  "directory_block_size": 4096,
+  "root_inode": 128,
+  "total_paths": 44,
+  "total_directories": 1,
+  "path_set_sha256": "17bd35968e1bfe1a8fe99a48bebfa2d2e08513a2e2ddd8b480ea36da09f49683",
+  "attribute_set_sha256": "6c48bc48f061edb19233cc72d193d6c90a6530018ad9f144a8e4bd48fa6cba2e",
+  "directories": [
+    {
+      "path": "/",
+      "inode": 128,
+      "source_format": "short_form",
+      "entries": 1
+    }
+  ],
+  "icount": 128,
+  "ifree": 79,
+  "allocated_inodes": 49,
+  "lazy_superblock_counters": true,
+  "metadata_inodes": [
+    129,
+    130
+  ],
+  "unlinked_inodes": [
+    133,
+    134,
+    135
+  ],
+  "allocation_groups": [
+    {
+      "count": 64,
+      "free_count": 56
+    },
+    {
+      "count": 64,
+      "free_count": 23
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    }
+  ],
+  "reachable_inodes": 44,
+  "unlinked_inode_count": 3,
+  "unreferenced_inodes": 0
+}

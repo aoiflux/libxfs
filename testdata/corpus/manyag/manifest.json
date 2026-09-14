@@ -1,0 +1,113 @@
+{
+  "case": "manyag",
+  "generator": "mkfs.xfs version 6.6.0",
+  "oracle_used": "kernel mount and xfs_db",
+  "block_size": 4096,
+  "directory_block_size": 4096,
+  "root_inode": 128,
+  "total_paths": 2417,
+  "total_directories": 9,
+  "path_set_sha256": "ff106136d23e86aec74dbf54de75898e3e095b57c1a3cf4ab2e51bca21eff2ac",
+  "attribute_set_sha256": "b4afbc16ad862fa1d590e34a2dc60b504be3c4f0c396ff02b4115d8834f90f99",
+  "directories": [
+    {
+      "path": "/",
+      "inode": 128,
+      "source_format": "short_form",
+      "entries": 8
+    },
+    {
+      "path": "/g1",
+      "inode": 131,
+      "source_format": "leaf",
+      "entries": 301
+    },
+    {
+      "path": "/g2",
+      "inode": 262272,
+      "source_format": "leaf",
+      "entries": 301
+    },
+    {
+      "path": "/g3",
+      "inode": 524416,
+      "source_format": "leaf",
+      "entries": 301
+    },
+    {
+      "path": "/g4",
+      "inode": 786560,
+      "source_format": "leaf",
+      "entries": 301
+    },
+    {
+      "path": "/g5",
+      "inode": 1179776,
+      "source_format": "leaf",
+      "entries": 301
+    },
+    {
+      "path": "/g6",
+      "inode": 1310848,
+      "source_format": "leaf",
+      "entries": 301
+    },
+    {
+      "path": "/g7",
+      "inode": 1572992,
+      "source_format": "leaf",
+      "entries": 301
+    },
+    {
+      "path": "/g8",
+      "inode": 1835136,
+      "source_format": "leaf",
+      "entries": 301
+    }
+  ],
+  "icount": 2560,
+  "ifree": 141,
+  "allocated_inodes": 2419,
+  "lazy_superblock_counters": true,
+  "metadata_inodes": [
+    129,
+    130
+  ],
+  "allocation_groups": [
+    {
+      "count": 320,
+      "free_count": 15
+    },
+    {
+      "count": 320,
+      "free_count": 18
+    },
+    {
+      "count": 320,
+      "free_count": 18
+    },
+    {
+      "count": 320,
+      "free_count": 18
+    },
+    {
+      "count": 320,
+      "free_count": 18
+    },
+    {
+      "count": 320,
+      "free_count": 18
+    },
+    {
+      "count": 320,
+      "free_count": 18
+    },
+    {
+      "count": 320,
+      "free_count": 18
+    }
+  ],
+  "reachable_inodes": 2417,
+  "unlinked_inode_count": 0,
+  "unreferenced_inodes": 0
+}
