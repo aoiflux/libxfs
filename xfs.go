@@ -20,19 +20,29 @@
 //		fmt.Println(entry.Name, entry.InodeNumber, libxfs.DirEntryFileTypeName(entry.FileType))
 //	}
 //
-// From a volume, the API divides into five groups:
+// From a volume, the API divides into seven groups:
 //
 //   - Geometry and features: [Volume.Superblock], and the feature predicates on
-//     [Superblock] such as [Superblock.HasBigTimestamps].
+//     [Superblock] such as [Superblock.HasBigTimestamps]. [Superblock.UUID] is
+//     the volume's identity, which is what confirms that two captures describe
+//     the same filesystem.
 //   - Metadata: [Volume.OpenInode], [Volume.OpenInodeByPath] and the timestamp
-//     accessors on [Inode].
-//   - Content: [Volume.ReadFileData], [Volume.ReadInodeData] and
+//     accessors on [Inode]. [Inode.Generation] is di_gen, which says whether an
+//     inode number still names the file it named before.
+//   - Content: [Volume.ReadFileData], [Volume.ReadInodeData],
+//     [Volume.OpenInodeReader] for an [io.ReaderAt] over one file, and
 //     [Volume.ListInodeExtendedAttributes].
-//   - Directories: [Volume.ListDirectoryEntries] for the plain view, and
+//   - Directories: [Volume.ListDirectoryEntries] for the plain view,
+//     [Volume.Walk] to recurse with full paths, and
 //     [Volume.ScanDirectoryRecordsWithOptions] for the forensic view that also
 //     reports free slots and carved candidates.
+//   - Location: [Volume.DataRuns] and [Volume.AttributeRuns] give the byte
+//     ranges a file occupies on the medium, and [Volume.FileSystemBlockOffset]
+//     converts a single block number. See "Locating data" below.
 //   - Completeness: [Volume.EnumerateAllocatedInodes] and
 //     [Volume.InodeCompletenessReport], described below.
+//   - The log: [Volume.LogRecords], [Volume.LogTransactions] and
+//     [Volume.ChangedByteRanges], described below.
 //
 // # Completeness, and the inodes a walk cannot reach
 //
@@ -71,6 +81,50 @@
 // b-tree — so [Volume.Report] omits it unless ReportOptions.IncludeInodeCompleteness
 // asks for it.
 //
+// # Locating data on the medium
+//
+// An [Extent] gives a file's layout in filesystem block numbers, which are not
+// linear: XFS packs the allocation group into the high bits, and the stride
+// between groups on disk is sb_agblocks rather than the power of two those bits
+// suggest. Multiplying a block number by the block size therefore names a place
+// the data is not, for every group above the first — and agrees with the truth
+// on a small single-group image, which is what makes the mistake easy to ship.
+//
+// [Volume.FileSystemBlockOffset] is the conversion. [Volume.DataRuns] applies
+// it across a whole file and is the call to use when walking many inodes: it
+// returns the same ranges as [Volume.InodeForensicReport] without that call's
+// per-file checksum verification and extended-attribute enumeration.
+//
+//	runs, err := volume.DataRuns(ctx, inodeNumber)
+//	if err != nil {
+//		return err
+//	}
+//	for _, run := range runs {
+//		if run.IsSparse && !run.IsUnwritten {
+//			continue // a hole occupies nothing
+//		}
+//		fmt.Println(run.StartOffset, run.EndOffset)
+//	}
+//
+// # The log
+//
+// The log is the filesystem's own record of what it changed. [Volume.LogRecords]
+// returns its records in sequence, [Volume.LogTransactions] reassembles the
+// transactions spread across them, and [Volume.ChangedByteRanges] reduces those
+// to the spans of the volume that were rewritten — a changed-block list obtained
+// without walking a single directory.
+//
+// Three things are worth knowing before relying on it. The log is circular, so
+// it holds only recent history and records from an earlier pass survive in it;
+// they are returned too, ordered by [LSN], because a stale record is still
+// something the filesystem wrote. A transaction with no commit region never took
+// effect, and is reported as such rather than as a change. And an XFS log record
+// carries a sequence number and no wall-clock time at all, so its records can be
+// ordered exactly but not dated.
+//
+// Nothing here replays the log. An unreadable image stays unreadable; this
+// reports what the log says, and never applies it.
+//
 // # Reading damaged images
 //
 // The default behaviour is strict: a malformed structure is reported as an
@@ -100,9 +154,12 @@
 // filesystem block size, extent-list and b-tree data forks, short-form and
 // block-based extended attributes with remote values, 64-bit "bigtime"
 // timestamps, 64-bit (nrext64) extent counters, and both the classic and
-// sparse-inode layouts of the inode b-tree records. An image carrying an
-// incompatible feature this parser does not understand is refused rather than
-// silently misread.
+// sparse-inode layouts of the inode b-tree records. The internal log is read at
+// all three of its levels — records, transactions and the items naming changed
+// buffers, inodes, inode chunks and freed extents — including the cycle-data
+// stuffing and the checksum that protect a record, and log item structures
+// written in either byte order. An image carrying an incompatible feature this
+// parser does not understand is refused rather than silently misread.
 //
 // Writing is out of scope; this package never modifies its input.
 package libxfs

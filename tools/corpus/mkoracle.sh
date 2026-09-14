@@ -104,6 +104,17 @@ oracle_b() {
 	# that error cannot take the fields above down with it.
 	xfs_db -r -c "sb 0" -c "p pquotino" "$image" >> "$dir/sb.txt" 2>/dev/null || true
 
+	# The volume identity and the log's geometry. uuid is what says two captures
+	# describe the same filesystem; meta_uuid is what v5 metadata headers are
+	# stamped with, and differs from uuid only where the filesystem was given a
+	# new one after it was made. logstart and logblocks bound the log region.
+	xfs_db -r -c "sb 0" \
+		-c "p uuid logstart logblocks logsunit logsectsize" \
+		"$image" >> "$dir/sb.txt" 2>&1
+	xfs_db -r -c "sb 0" -c "p meta_uuid" "$image" >> "$dir/sb.txt" 2>/dev/null || true
+
+	oracle_log "$dir" "$image"
+
 	# blockget walks the whole filesystem and gives up part way through when it
 	# meets something it considers wrong, which an inode no directory references
 	# is. On the orphan case it stops after a handful of names, so the table it
@@ -149,6 +160,37 @@ oracle_b() {
 	} > "$dir/dirinfo.txt"
 
 	log "$(basename "$dir"): Oracle B wrote $(grep -c '^## ino' "$dir/dirinfo.txt") directories, $(wc -l < "$dir/ncheck.txt") named inodes"
+}
+
+# oracle_log dumps the log with xfs_logprint.
+#
+# This is the only independent reading of the log available: xfs_logprint is a
+# separate implementation of the same framing, including the cycle-data
+# unstuffing and the record checksum, so agreement with it is evidence rather
+# than a parser agreeing with its own fixtures.
+#
+# Its absence is recorded rather than fatal. An image with an external log has
+# nothing to print, and older xfsprogs lack some of these options; neither is a
+# reason to fail the whole oracle.
+oracle_log() {
+	local dir="$1"
+	local image="$2"
+
+	rm -f "$dir/logprint.missing"
+
+	# -t prints the transactions, which is the level that names changed
+	# buffers and inodes.
+	if ! xfs_logprint -t "$image" > "$dir/logprint.txt" 2>"$dir/logprint.err"; then
+		: > "$dir/logprint.missing"
+		log "$(basename "$dir"): xfs_logprint could not read this log (see logprint.err)"
+		return
+	fi
+
+	# The record headers on their own, which is what the record-level parse is
+	# compared against.
+	xfs_logprint -n "$image" > "$dir/logprint-headers.txt" 2>/dev/null || true
+
+	log "$(basename "$dir"): Oracle B wrote $(wc -l < "$dir/logprint.txt") lines of log"
 }
 
 # oracle_agi dumps every allocation group's inode header.
@@ -209,7 +251,7 @@ oracle_bulkstat() {
 # node-indexed one: index blocks live above the 32 GiB data-space boundary.
 dump_inode() {
 	local image="$1" ino="$2"
-	printf 'inode %s\np core.format core.size core.nextents core.nblocks core.mode core.naextents core.forkoff\nbmap -d\n' "$ino" \
+	printf 'inode %s\np core.format core.size core.nextents core.nblocks core.mode core.naextents core.forkoff core.gen\nbmap -d\n' "$ino" \
 		| xfs_db -r "$image" 2>&1
 }
 

@@ -20,7 +20,12 @@ const (
 	sbOffsetMagic                 = 0
 	sbOffsetBlockSize             = 4
 	sbOffsetDataBlocks            = 8
+	sbOffsetUUID                  = 32
 	sbOffsetLogStart              = 48
+	sbOffsetLogBlocks             = 96
+	sbOffsetLogSectorSizeLog      = 193
+	sbOffsetLogSectorSize         = 194
+	sbOffsetLogStripeUnit         = 196
 	sbOffsetRootInode             = 56
 	sbOffsetRealtimeBitmapInode   = 64
 	sbOffsetRealtimeSummaryInode  = 72
@@ -42,8 +47,16 @@ const (
 	sbOffsetSecondaryFeatureFlags = 204
 	sbOffsetSparseInodeAlignment  = 228
 	sbOffsetProjectQuotaInode     = 232
+	// sbOffsetMetaUUID is sb_meta_uuid, a v5-only field. When the meta-uuid
+	// incompatible feature is set, this rather than sb_uuid is the value
+	// stamped into every v5 metadata header, which lets a filesystem be
+	// reassigned a new sb_uuid without rewriting all of its metadata.
+	sbOffsetMetaUUID = 248
 
 	sbFilesystemNameLength = 12
+
+	// sbUUIDLength is the width of sb_uuid and sb_meta_uuid.
+	sbUUIDLength = 16
 )
 
 // nullInodeNumber is NULLFSINO, which the superblock stores in an inode field
@@ -149,6 +162,15 @@ const (
 	inodeOffsetAttributeExtents   = 80
 	inodeOffsetAttributeForkShift = 82
 	inodeOffsetAttributeFormat    = 83
+	// inodeOffsetGeneration is di_gen, the inode generation number. It is
+	// incremented every time the inode slot is reused for a different file,
+	// which is what makes reuse detectable: an inode number alone cannot
+	// distinguish a modified file from a wholly different one that inherited
+	// the slot. NFS filehandles rely on it for exactly this reason.
+	//
+	// It lives in the 96-byte core shared by every inode version, so unlike
+	// di_crc or di_ino it needs no version gate.
+	inodeOffsetGeneration = 92
 	// inodeOffsetNextUnlinked is di_next_unlinked, which sits immediately after
 	// the 96-byte inode core in every inode version. It holds the relative
 	// inode number of the next entry on an AGI unlinked chain, or agiNullInode

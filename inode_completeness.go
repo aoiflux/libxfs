@@ -80,12 +80,15 @@ type RecoverableInode struct {
 	// zero when it could not be opened, in which case Anomalies says why. An
 	// inode that cannot be opened is still reported: that it exists is a fact
 	// established by the inode b-tree, independent of whether it parses.
-	Type             string    `json:"type,omitempty"`
-	FileMode         uint16    `json:"file_mode,omitempty"`
-	Size             uint64    `json:"size,omitempty"`
-	OwnerID          uint32    `json:"owner_id,omitempty"`
-	GroupID          uint32    `json:"group_id,omitempty"`
-	NumberOfLinks    uint32    `json:"number_of_links"`
+	Type          string `json:"type,omitempty"`
+	FileMode      uint16 `json:"file_mode,omitempty"`
+	Size          uint64 `json:"size,omitempty"`
+	OwnerID       uint32 `json:"owner_id,omitempty"`
+	GroupID       uint32 `json:"group_id,omitempty"`
+	NumberOfLinks uint32 `json:"number_of_links"`
+	// Generation is di_gen, which says whether this orphan is still the file it
+	// was at an earlier capture or a different one that inherited the slot.
+	Generation       uint32    `json:"generation,omitempty"`
 	ModificationTime time.Time `json:"modification_time,omitempty"`
 	InodeChangeTime  time.Time `json:"inode_change_time,omitempty"`
 
@@ -680,6 +683,7 @@ func (v *Volume) describeOrphan(orphan *RecoverableInode, reachable map[uint64]*
 	orphan.OwnerID = inode.OwnerID
 	orphan.GroupID = inode.GroupID
 	orphan.NumberOfLinks = inode.NumberOfLinks
+	orphan.Generation = inode.Generation
 	orphan.ModificationTime = inode.ModificationTime()
 	orphan.InodeChangeTime = inode.InodeChangeTime()
 

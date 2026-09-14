@@ -22,7 +22,10 @@ go run . ../../disk.img
 ### 2. traverse - Recursive Traversal From a Selected Folder
 
 Traverses the file system starting at a selected folder (inode number or
-absolute path). This currently supports short-form inline directory decoding.
+absolute path), to a bounded depth. All directory formats are supported:
+short-form, block, leaf, node and btree.
+
+For an unbounded traversal with full paths, use the `walk` example instead.
 
 ```bash
 cd examples/traverse
@@ -96,6 +99,44 @@ go run . ../../disk.img /carvey 500
 go run . ../../disk.img / 500 strict
 ```
 
+
+### 9. walk - Recursive Enumeration With Paths and Generations
+
+Walks every entry under a starting point, printing the full path, inode number,
+generation and parent inode of each. The generation is what tells a later
+capture whether an inode number still names the same file.
+
+```bash
+cd examples/walk
+go run . ../../disk.img
+go run . ../../disk.img /home
+go run . ../../disk.img 128 1000
+```
+
+### 10. runs - Where a File Lives on the Medium
+
+Prints the volume-absolute byte ranges a file occupies, with holes, unwritten
+extents and written data distinguished. The offsets already account for the
+allocation group XFS packs into every block number.
+
+```bash
+cd examples/runs
+go run . ../../disk.img /var/log/syslog
+```
+
+### 11. log - Reading the XFS Journal
+
+Reads the log at three levels: the record sequence, the reassembled
+transactions with their items, and the changed byte ranges and inodes those
+imply. Requires an internal log.
+
+```bash
+cd examples/log
+go run . ../../disk.img
+go run . ../../disk.img transactions
+go run . ../../disk.img changes
+```
+
 ## Building Examples
 
 ```bash
@@ -127,6 +168,15 @@ cd ../dirscan
 go build
 
 cd ../completeness
+go build
+
+cd ../walk
+go build
+
+cd ../runs
+go build
+
+cd ../log
 go build
 ```
 

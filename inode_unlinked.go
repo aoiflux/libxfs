@@ -44,6 +44,11 @@ type UnlinkedInode struct {
 	// Position is how far along the chain the inode sits, counting from zero at
 	// the head. The head is the most recently unlinked inode in that bucket.
 	Position int `json:"position"`
+	// Generation is di_gen, read from the same inode core the chain link comes
+	// out of. It is what says whether a deleted-but-open file seen in an
+	// earlier capture is still this one, or whether the slot has since been
+	// reused for something else.
+	Generation uint32 `json:"generation"`
 }
 
 // UnlinkedInodes returns every inode on an AGI unlinked chain, in allocation
@@ -164,7 +169,7 @@ func (v *Volume) followUnlinkedChain(ctx context.Context, allocationGroup uint32
 			return chain, anomalies
 		}
 
-		next, err := v.nextUnlinkedInode(allocationGroup, uint64(current))
+		next, generation, err := v.nextUnlinkedInode(allocationGroup, uint64(current))
 		if err != nil {
 			anomalies = append(anomalies, ReportAnomaly{
 				Code:     "UNLINKED_CHAIN_BROKEN",
@@ -181,35 +186,38 @@ func (v *Volume) followUnlinkedChain(ctx context.Context, allocationGroup uint32
 			AllocationGroup: allocationGroup,
 			Bucket:          bucket,
 			Position:        position,
+			Generation:      generation,
 		})
 		current = next
 	}
 	return chain, anomalies
 }
 
-// nextUnlinkedInode reads di_next_unlinked out of one inode.
+// nextUnlinkedInode reads di_next_unlinked and di_gen out of one inode.
 //
-// The inode is read directly rather than through OpenInode, because the link
-// field sits in the inode core and needs none of the fork parsing OpenInode
-// does, and because a chain must remain followable through an inode whose forks
-// are too damaged to parse.
-func (v *Volume) nextUnlinkedInode(allocationGroup uint32, relativeInode uint64) (uint32, error) {
+// The inode is read directly rather than through OpenInode, because both fields
+// sit in the inode core and need none of the fork parsing OpenInode does, and
+// because a chain must remain followable through an inode whose forks are too
+// damaged to parse. The generation costs nothing extra: di_gen is the field
+// immediately before the chain link, inside the bytes already read.
+func (v *Volume) nextUnlinkedInode(allocationGroup uint32, relativeInode uint64) (uint32, uint32, error) {
 	offset, err := v.inodeByteOffset(allocationGroup, relativeInode)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	header := make([]byte, inodeOffsetNextUnlinked+4)
 	if err := v.readAt(header, offset); err != nil {
-		return 0, wrapIOError("read", offset, len(header), err)
+		return 0, 0, wrapIOError("read", offset, len(header), err)
 	}
 	if !hasInodeMagic(header) {
-		return 0, wrapParseError(offset, "inode_signature", ErrInvalidInode)
+		return 0, 0, wrapParseError(offset, "inode_signature", ErrInvalidInode)
 	}
 
 	next, ok := readUint32BE(header, inodeOffsetNextUnlinked)
 	if !ok {
-		return 0, wrapParseError(offset+inodeOffsetNextUnlinked, "di_next_unlinked", ErrInvalidInode)
+		return 0, 0, wrapParseError(offset+inodeOffsetNextUnlinked, "di_next_unlinked", ErrInvalidInode)
 	}
-	return next, nil
+	generation, _ := readUint32BE(header, inodeOffsetGeneration)
+	return next, generation, nil
 }

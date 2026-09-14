@@ -22,7 +22,8 @@ func main() {
 		fmt.Println("  ./traverse disk.img /")
 		fmt.Println("  ./traverse disk.img 128")
 		fmt.Println("  ./traverse disk.img /home 4")
-		fmt.Println("\nNote: Path traversal currently supports short-form inline directories.")
+		fmt.Println("\nSee the walk example for the same traversal without a depth limit,")
+		fmt.Println("using Volume.Walk rather than hand-rolled recursion.")
 		os.Exit(1)
 	}
 

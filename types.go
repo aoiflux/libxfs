@@ -1,14 +1,33 @@
 package libxfs
 
 import (
+	"fmt"
 	"sort"
 	"time"
 )
 
 type Superblock struct {
-	BlockSize                uint32
-	NumberOfBlocks           uint64
-	JournalBlockNumber       uint64
+	BlockSize      uint32
+	NumberOfBlocks uint64
+
+	// JournalBlockNumber is sb_logstart, the filesystem block the log begins
+	// at. It is zero when the log lives on a separate device, in which case
+	// nothing in this image describes its contents.
+	//
+	// It is an XFS filesystem block number like any other, so resolve it with
+	// [Volume.FileSystemBlockOffset] rather than by scaling it.
+	JournalBlockNumber uint64
+	// JournalBlockCount is sb_logblocks, the log's length in filesystem blocks.
+	// Together with JournalBlockNumber it bounds the region the log occupies.
+	JournalBlockCount uint32
+	// JournalSectorSize is sb_logsectsize, the sector size of the log device.
+	// It is zero on a filesystem whose log shares the data device's sector
+	// size; use [Superblock.LogSectorSize], which resolves that.
+	JournalSectorSize uint16
+	// JournalStripeUnit is sb_logsunit, the alignment log writes are padded to
+	// in bytes. It is zero or one when writes are not aligned.
+	JournalStripeUnit uint32
+
 	RootDirectoryInodeNumber uint64
 	AllocationGroupSize      uint32
 	NumberOfAllocationGroups uint32
@@ -19,8 +38,19 @@ type Superblock struct {
 	DirectoryBlockSize       uint32
 	VolumeLabel              [12]byte
 	SecondaryFeatureFlags    uint32
-	RelativeBlockNumberBits  uint8
-	RelativeInodeNumberBits  uint8
+
+	// UUID is sb_uuid, the canonical identifier of this filesystem. It is
+	// present on v4 and v5 alike and is what confirms that two captures
+	// describe the same volume.
+	//
+	// MetaUUID is sb_meta_uuid, a v5-only field that is zero unless the
+	// meta-uuid feature is set. Prefer [Superblock.MetadataUUID], which
+	// returns whichever of the two v5 metadata headers are actually stamped
+	// with.
+	UUID                    [sbUUIDLength]byte
+	MetaUUID                [sbUUIDLength]byte
+	RelativeBlockNumberBits uint8
+	RelativeInodeNumberBits uint8
 
 	// v5-only feature words. These are zero on v4 filesystems, which do not
 	// have the fields at all.
@@ -116,6 +146,77 @@ func (s Superblock) HasLargeExtentCounts() bool {
 // changes the inode b-tree record layout: see [InodeChunk].
 func (s Superblock) HasSparseInodes() bool {
 	return s.HasFeatureIncompat(FeatureIncompatSparseInodes)
+}
+
+// HasMetaUUID reports whether v5 metadata headers are stamped with sb_meta_uuid
+// rather than sb_uuid. It is always false on a v4 filesystem, which has no
+// sb_meta_uuid at all.
+func (s Superblock) HasMetaUUID() bool {
+	return s.HasFeatureIncompat(FeatureIncompatMetaUUID)
+}
+
+// MetadataUUID returns the UUID that this filesystem's v5 metadata headers
+// carry: sb_meta_uuid when the meta-uuid feature is set, and sb_uuid otherwise.
+//
+// Use [Superblock.UUID] to identify the volume and this to validate metadata.
+// They are the same value on most filesystems and deliberately differ on one
+// whose sb_uuid was reassigned after it was made.
+func (s Superblock) MetadataUUID() [sbUUIDLength]byte {
+	if s.HasMetaUUID() {
+		return s.MetaUUID
+	}
+	return s.UUID
+}
+
+// UUIDString formats sb_uuid in the usual 8-4-4-4-12 hexadecimal form.
+//
+// It returns the empty string for an all-zero UUID, which is what a v4 image
+// made by a tool that never set one looks like, so that an absent identifier is
+// not reported as the zero identifier.
+func (s Superblock) UUIDString() string {
+	return formatUUID(s.UUID)
+}
+
+// MetadataUUIDString formats [Superblock.MetadataUUID].
+func (s Superblock) MetadataUUIDString() string {
+	return formatUUID(s.MetadataUUID())
+}
+
+// formatUUID renders a raw 16-byte UUID, or "" when it is all zeros.
+func formatUUID(uuid [sbUUIDLength]byte) string {
+	if uuid == ([sbUUIDLength]byte{}) {
+		return ""
+	}
+	return fmt.Sprintf("%x-%x-%x-%x-%x",
+		uuid[0:4], uuid[4:6], uuid[6:8], uuid[8:10], uuid[10:16])
+}
+
+// HasLogFeatureIncompat reports whether an incompatible log feature bit is set.
+//
+// A log carrying one this parser does not know is framed in a way it cannot
+// read, so [Volume.LogRecords] refuses it rather than decoding it into
+// plausible nonsense.
+func (s Superblock) HasLogFeatureIncompat(feature uint32) bool {
+	return s.FeaturesLogIncompat&feature != 0
+}
+
+// HasInternalLog reports whether the log lives on this volume rather than on a
+// separate device. Only an internal log can be read from an image.
+func (s Superblock) HasInternalLog() bool {
+	return s.JournalBlockNumber != 0 && s.JournalBlockCount != 0
+}
+
+// LogSectorSize returns the sector size the log is written in.
+//
+// sb_logsectsize is zero on a filesystem whose log shares the data device's
+// sector size, which is every filesystem with an internal log, so this falls
+// back to sb_sectsize rather than returning a zero a caller would have to
+// interpret.
+func (s Superblock) LogSectorSize() uint16 {
+	if s.JournalSectorSize != 0 {
+		return s.JournalSectorSize
+	}
+	return s.SectorSize
 }
 
 // LazySuperblockCounters reports whether Icount and Ifree are lazily
@@ -254,6 +355,13 @@ type Inode struct {
 	AttributesForkType uint8
 	DeviceIdentifier   uint32
 
+	// Generation is di_gen, which XFS increments every time this inode slot is
+	// reused for a different file. Two captures showing the same inode number
+	// with different generations are looking at two different files, not at one
+	// file that changed, which is the distinction an inode number alone cannot
+	// make.
+	Generation uint32
+
 	DataForkOffset       uint16
 	DataForkSize         uint16
 	AttributesForkOffset uint16
@@ -287,6 +395,16 @@ type DirectoryEntry struct {
 	// FileType is the XFS directory entry file type (DirEntryFileType*).
 	// It is DirEntryFileTypeUnknown on filesystems without the ftype feature.
 	FileType uint8
+	// Generation is the target inode's di_gen, and is zero unless whoever
+	// produced this entry opened that inode. [Volume.Walk] fills it, because it
+	// opens every inode it visits anyway; [Volume.ListDirectoryEntries] and the
+	// other listing calls leave it zero, because an XFS directory entry records
+	// only a name, an inode number and a file type, so resolving the generation
+	// would turn a single-block read into one inode read per entry.
+	//
+	// Zero is also a legal generation, so do not read it as "unresolved"
+	// without knowing which call produced the entry.
+	Generation uint32
 }
 
 // RecoveryConfidence labels how much trust a recovered directory record

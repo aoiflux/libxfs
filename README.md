@@ -16,6 +16,10 @@ and an API designed for tooling, incident response, and data recovery workflows.
   scanning
 - Self-checking completeness: reconciles a directory walk against every inode
   the filesystem has allocated, and surfaces the ones no directory reaches
+- Byte-accurate location: resolves a file's extents to volume offsets, unpacking
+  the allocation group XFS hides in every block number
+- Reads the XFS log, down to the buffers, inodes and extents each transaction
+  touched, for a changed-block list that needs no tree walk
 
 ## Installation
 
@@ -114,6 +118,11 @@ Inode/path access:
 
 Directory and file reads:
 
+- `(*Volume).Walk(ctx context.Context, rootInode uint64, fn WalkFunc) error`
+- `(*Volume).WalkRoot(ctx context.Context, fn WalkFunc) error`
+- `(*Volume).WalkWithOptions(ctx context.Context, rootInode uint64, options WalkOptions, fn WalkFunc) ([]ReportAnomaly, error)`
+- `(*Volume).OpenInodeReader(inodeNumber uint64) (io.ReaderAt, error)`
+- `(*Volume).OpenInodeReaderByPath(path string) (io.ReaderAt, error)`
 - `(*Volume).ListDirectoryEntries(inodeNumber uint64) ([]DirectoryEntry, error)`
 - `(*Volume).ListDirectoryEntriesByPath(path string) ([]DirectoryEntry, error)`
 - `(*Volume).ListRootDirectoryEntries() ([]DirectoryEntry, error)`
@@ -127,6 +136,23 @@ Directory and file reads:
 xattrs:
 
 - `(*Volume).ListInodeExtendedAttributes(inodeNumber uint64) ([]ExtendedAttribute, error)`
+
+Locating data on the medium:
+
+- `(*Volume).FileSystemBlockOffset(fileSystemBlock uint64) (int64, error)`
+- `(*Volume).DataRuns(ctx context.Context, inodeNumber uint64) ([]ByteRange, error)`
+- `(*Volume).DataRunsByPath(ctx context.Context, path string) ([]ByteRange, error)`
+- `(*Volume).AttributeRuns(ctx context.Context, inodeNumber uint64) ([]ByteRange, error)`
+- `(*Volume).AttributeRunsByPath(ctx context.Context, path string) ([]ByteRange, error)`
+
+The log:
+
+- `(*Volume).LogRecords(ctx context.Context) ([]LogRecord, error)`
+- `(*Volume).LogRecordsWithOptions(ctx context.Context, options LogOptions) (LogScan, error)`
+- `(*Volume).LogTransactions(ctx context.Context) ([]LogTransaction, error)`
+- `(*Volume).LogTransactionsWithOptions(ctx context.Context, options LogOptions) (LogTransactionScan, error)`
+- `(*Volume).ChangedByteRanges(ctx context.Context) ([]ByteRange, error)`
+- `(*Volume).ChangedInodes(ctx context.Context) ([]uint64, error)`
 
 Forensics:
 
@@ -155,6 +181,72 @@ Completeness and unreachable inodes:
 - `(*Volume).AllocationGroupCount() int`
 - `(*Volume).AllocationGroupInodeInfo(index int) (InodeInformation, error)`
 - `Superblock.AllocatedInodes() uint64`, `Superblock.MetadataInodeNumbers() []uint64`
+
+## Locating data on the medium
+
+An `Extent` describes a file's layout in XFS filesystem block numbers, and those
+are not linear addresses. The allocation group is packed into the high bits, and
+the stride between groups on disk is `sb_agblocks`, not the power of two those
+bits imply. Multiplying a block number by the block size therefore names a place
+the data is not — for every allocation group above the first. Group zero is the
+one case where the naive answer is right, which is exactly why the mistake
+survives testing on small images.
+
+`DataRuns` does the conversion across a whole file:
+
+```go
+runs, err := volume.DataRuns(ctx, inodeNumber)
+if err != nil {
+	return err
+}
+for _, run := range runs {
+	if run.IsSparse && !run.IsUnwritten {
+		continue // a hole occupies nothing
+	}
+	fmt.Printf("%d..%d\n", run.StartOffset, run.EndOffset)
+}
+```
+
+It returns the same ranges as `InodeForensicReport`, without that call's
+per-file checksum verification, extended-attribute enumeration and fragmentation
+analysis, which makes it usable across millions of inodes. `AttributeRuns` does
+the same for the attribute fork, and `FileSystemBlockOffset` converts a single
+block number.
+
+An unwritten extent keeps its offset even though it reads as zeros: it occupies
+real blocks whose previous contents may still be on the medium. A hole has no
+location, and is reported with no offset at all.
+
+## The log
+
+The log is what the filesystem wrote down before it wrote anything else, so it
+is the one place that records what changed rather than only what is:
+
+```go
+ranges, err := volume.ChangedByteRanges(ctx)   // spans of the volume rewritten
+inodes, err := volume.ChangedInodes(ctx)       // inodes modified
+```
+
+`LogRecords` returns the raw record sequence, and `LogTransactions` reassembles
+the transactions spread across it, down to the items naming changed buffers,
+inodes, newly created inode chunks and freed extents.
+
+Three properties matter before relying on it:
+
+- **The log is circular.** It holds recent history only, and records from an
+  earlier pass around it survive in the gaps. Those are returned too, ordered by
+  `LSN`, because a stale record is still something the filesystem wrote.
+- **An uncommitted transaction is not a change.** A transaction with no commit
+  region was in flight when the image was captured and never took effect. It is
+  reported and marked, and excluded from `ChangedByteRanges`.
+- **There are no timestamps.** An XFS log record carries a log sequence number —
+  a cycle and a block — and no wall-clock time. Records can be ordered exactly
+  against each other and cannot be dated. A journal such as ext4's jbd2 supports
+  questions this one does not.
+
+The log is read, never replayed. An unmount record in the log is also direct
+evidence that the image was captured after a clean unmount rather than from a
+running or crashed system.
 
 ## Completeness
 
@@ -442,18 +534,27 @@ preallocated files, hardlinks, device nodes, 255-byte and non-ASCII names,
 1 KiB/4 KiB/16 KiB geometries, v4 and v4-without-ftype images, eight-allocation-
 group and sparse/dense inode-chunk images, one image with a directory block
 deliberately destroyed, one with a recorded set of entries deleted from a live
-directory, and one snapshotted while three files were deleted but still open.
+directory, one snapshotted while three files were deleted but still open, and
+one snapshotted with its log still holding the records of recent work.
 
 That last case is the only way to get a populated AGI unlinked list: processing
 those chains is part of unmounting, so the image is frozen and copied with the
 file descriptors still held. It is the one image in the corpus containing inodes
 that hold data and that no directory names at all.
 
+The log case exists because neither `mkfs.xfs` nor a clean unmount leaves
+anything in the log worth reading. It uses the same freeze-and-snapshot trick as
+the orphan case: quiescing pushes the transactions out to disk, and the image is
+copied while still mounted, so what reaches the snapshot is the log as a running
+system had it.
+
 `tools/corpus/mkoracle.sh` describes each image twice: once through a read-only
 kernel mount, and once through `xfs_db`, which needs neither a mount nor kernel
 XFS support. The two are checked against each other before either is used to
 judge libxfs. The second oracle is what covers v4 images, which kernels built
-without `CONFIG_XFS_SUPPORT_V4` refuse to mount at all.
+without `CONFIG_XFS_SUPPORT_V4` refuse to mount at all. The log gets a third:
+`xfs_logprint`, which is an independent implementation of the same record
+framing, including the cycle-data unstuffing and the record checksum.
 
 The reverse gap exists too, on exactly one case. `xfs_db`'s `blockget` stops part
 way through a filesystem it considers damaged, and an inode that no directory

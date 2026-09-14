@@ -504,6 +504,40 @@ func (f *fixtureImage) setInodeSize(inodeNumber uint64, size uint64) {
 	binary.BigEndian.PutUint64(f.data[offset+56:offset+64], size)
 }
 
+// setUUIDs stamps sb_uuid and sb_meta_uuid. Offsets come from xfs_dsb rather
+// than from the parser's own constants.
+func (f *fixtureImage) setUUIDs(uuid, metaUUID [16]byte) {
+	copy(f.data[32:48], uuid[:])
+	copy(f.data[248:264], metaUUID[:])
+}
+
+// setInodeGeneration stamps di_gen, which sits between di_flags and
+// di_next_unlinked in the 96 byte inode core.
+func (f *fixtureImage) setInodeGeneration(inodeNumber uint64, generation uint32) {
+	offset := inodeNumber * fixtureInodeSize
+	binary.BigEndian.PutUint32(f.data[offset+92:offset+96], generation)
+}
+
+// fixtureExtent describes one data fork extent for addExtentFile.
+type fixtureExtent struct {
+	logicalBlock  uint64
+	physicalBlock uint64
+	blockCount    uint32
+	sparse        bool
+}
+
+// addExtentFile writes a regular file inode whose data fork is an extent list.
+//
+// The blocks themselves are not allocated or filled; the point is the mapping,
+// which is what the byte-range API reports on.
+func (f *fixtureImage) addExtentFile(inodeNumber uint64, size uint64, extents []fixtureExtent) {
+	forkOffset := f.writeInode(inodeNumber, FileTypeRegularFile|0644, ForkTypeExtents, size, uint32(len(extents)))
+	for i, extent := range extents {
+		record := encodeExtent(extent.logicalBlock, extent.physicalBlock, extent.blockCount, extent.sparse)
+		f.writeAt(forkOffset+uint64(i)*16, record[:])
+	}
+}
+
 func (f *fixtureImage) open(t *testing.T) *Volume {
 	t.Helper()
 	volume, err := Open(&mockReaderAt{data: f.data})

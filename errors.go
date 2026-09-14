@@ -18,6 +18,9 @@ var (
 	ErrUnsupportedXattrFormat = errors.New("unsupported extended attribute format")
 	ErrVolumeClosed           = errors.New("volume is closed")
 	ErrVerificationFailed     = errors.New("forensic verification failed")
+	// ErrLogNotPresent reports that the filesystem keeps its log on a separate
+	// device, so this image does not contain it.
+	ErrLogNotPresent = errors.New("log is not present in this image")
 	// ErrDirectoryTruncated reports that a directory scan stopped at a
 	// configured cap and the listing is therefore not the whole directory.
 	// It is returned alongside everything that was recovered.

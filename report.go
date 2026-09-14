@@ -71,49 +71,43 @@ type ReportAnomaly struct {
 
 // VolumeIntegrityReport summarizes core XFS geometry and validation findings.
 type VolumeIntegrityReport struct {
-	Type                     string          `json:"type"`
-	FormatVersion            uint8           `json:"format_version"`
-	BlockSize                uint32          `json:"block_size"`
-	InodeSize                uint16          `json:"inode_size"`
-	DirectoryBlockSize       uint32          `json:"directory_block_size"`
-	RootDirectoryInodeNumber uint64          `json:"root_directory_inode"`
-	AllocationGroupSize      uint32          `json:"allocation_group_size"`
-	NumberOfAllocationGroups uint32          `json:"number_of_allocation_groups"`
-	NumberOfBlocks           uint64          `json:"number_of_blocks"`
-	VolumeLabel              string          `json:"volume_label,omitempty"`
-	SuperblockCRCChecked     bool            `json:"superblock_crc_checked"`
-	SuperblockCRCValid       bool            `json:"superblock_crc_valid"`
-	Anomalies                []ReportAnomaly `json:"anomalies,omitempty"`
-}
-
-// InodeFragment describes one extent from the inode data fork.
-type InodeFragment struct {
-	StartOffset         uint64 `json:"start_offset"`
-	EndOffset           uint64 `json:"end_offset"`
-	LengthBytes         uint64 `json:"length_bytes"`
-	LogicalBlockNumber  uint64 `json:"logical_block_number"`
-	PhysicalBlockNumber uint64 `json:"physical_block_number"`
-	NumberOfBlocks      uint32 `json:"number_of_blocks"`
-	// IsSparse marks a fragment that reads back as zeros, whether because it
-	// is an unmapped hole or because it was preallocated and never written.
-	IsSparse bool `json:"is_sparse"`
-	// IsUnwritten distinguishes the second case: blocks were reserved on disk
-	// and never written to. Unlike a hole, PhysicalBlockNumber names real
-	// blocks whose prior contents may still be recoverable from the medium.
-	IsUnwritten bool `json:"is_unwritten"`
+	Type                     string `json:"type"`
+	FormatVersion            uint8  `json:"format_version"`
+	BlockSize                uint32 `json:"block_size"`
+	InodeSize                uint16 `json:"inode_size"`
+	DirectoryBlockSize       uint32 `json:"directory_block_size"`
+	RootDirectoryInodeNumber uint64 `json:"root_directory_inode"`
+	AllocationGroupSize      uint32 `json:"allocation_group_size"`
+	NumberOfAllocationGroups uint32 `json:"number_of_allocation_groups"`
+	NumberOfBlocks           uint64 `json:"number_of_blocks"`
+	VolumeLabel              string `json:"volume_label,omitempty"`
+	// VolumeUUID is sb_uuid, the identifier that confirms two captures describe
+	// the same volume. MetadataUUID is what this filesystem's v5 metadata
+	// headers are actually stamped with, which differs from VolumeUUID only on
+	// a filesystem whose UUID was reassigned after it was made. Both are empty
+	// when the image carries no UUID at all.
+	VolumeUUID           string          `json:"volume_uuid,omitempty"`
+	MetadataUUID         string          `json:"metadata_uuid,omitempty"`
+	SuperblockCRCChecked bool            `json:"superblock_crc_checked"`
+	SuperblockCRCValid   bool            `json:"superblock_crc_valid"`
+	Anomalies            []ReportAnomaly `json:"anomalies,omitempty"`
 }
 
 // InodeForensicReport is structured metadata for one inode.
 type InodeForensicReport struct {
-	InodeNumber            uint64              `json:"inode_number"`
-	Path                   string              `json:"path,omitempty"`
-	Type                   string              `json:"type"`
-	FileMode               uint16              `json:"file_mode"`
-	ForkType               uint8               `json:"fork_type"`
-	Size                   uint64              `json:"size"`
-	OwnerID                uint32              `json:"owner_id"`
-	GroupID                uint32              `json:"group_id"`
-	NumberOfLinks          uint32              `json:"number_of_links"`
+	InodeNumber   uint64 `json:"inode_number"`
+	Path          string `json:"path,omitempty"`
+	Type          string `json:"type"`
+	FileMode      uint16 `json:"file_mode"`
+	ForkType      uint8  `json:"fork_type"`
+	Size          uint64 `json:"size"`
+	OwnerID       uint32 `json:"owner_id"`
+	GroupID       uint32 `json:"group_id"`
+	NumberOfLinks uint32 `json:"number_of_links"`
+	// Generation is di_gen. Two reports of the same inode number with
+	// different generations describe two different files, not one file that
+	// changed.
+	Generation             uint32              `json:"generation"`
 	AccessTime             time.Time           `json:"access_time"`
 	ModificationTime       time.Time           `json:"modification_time"`
 	InodeChangeTime        time.Time           `json:"inode_change_time"`
@@ -239,6 +233,8 @@ func (v *Volume) volumeIntegrityReportWithMode(mode VerificationMode) (VolumeInt
 		NumberOfAllocationGroups: sb.NumberOfAllocationGroups,
 		NumberOfBlocks:           sb.NumberOfBlocks,
 		VolumeLabel:              strings.TrimRight(string(sb.VolumeLabel[:]), "\x00"),
+		VolumeUUID:               sb.UUIDString(),
+		MetadataUUID:             sb.MetadataUUIDString(),
 	}
 
 	checked, valid, crcErr := v.verifySuperblockCRC()
@@ -310,6 +306,7 @@ func (v *Volume) inodeForensicReportWithMode(inodeNumber uint64, mode Verificati
 		OwnerID:               inode.OwnerID,
 		GroupID:               inode.GroupID,
 		NumberOfLinks:         inode.NumberOfLinks,
+		Generation:            inode.Generation,
 		AccessTime:            inode.AccessTime(),
 		ModificationTime:      inode.ModificationTime(),
 		InodeChangeTime:       inode.InodeChangeTime(),
@@ -320,33 +317,9 @@ func (v *Volume) inodeForensicReportWithMode(inodeNumber uint64, mode Verificati
 		Fragmentation:         frag,
 	}
 
-	for _, extent := range inode.DataExtents {
-		isSparse := (extent.RangeFlags & ExtentFlagSparse) != 0
-		lengthBytes := uint64(extent.NumberOfBlocks) * uint64(v.ioh.blockSize)
-		fragment := InodeFragment{
-			LengthBytes:         lengthBytes,
-			LogicalBlockNumber:  extent.LogicalBlockNumber,
-			PhysicalBlockNumber: extent.PhysicalBlockNumber,
-			NumberOfBlocks:      extent.NumberOfBlocks,
-			IsSparse:            isSparse,
-			IsUnwritten:         (extent.RangeFlags & ExtentFlagUnwritten) != 0,
-		}
-		// StartOffset is a byte offset into the volume, so the allocation
-		// group packed into the block number has to be resolved first.
-		// Scaling the raw block number by the block size names a location
-		// that is not where the data lives.
-		//
-		// An unwritten fragment gets an offset even though it reads as zeros:
-		// it occupies real blocks, and where they are is exactly what makes it
-		// worth examining. A hole has no location to report.
-		if (!isSparse || fragment.IsUnwritten) && extent.NumberOfBlocks > 0 {
-			if start, err := v.fileSystemBlockOffset(extent.PhysicalBlockNumber); err == nil {
-				fragment.StartOffset = uint64(start)
-				fragment.EndOffset = fragment.StartOffset + lengthBytes
-			}
-		}
-		report.Fragments = append(report.Fragments, fragment)
-	}
+	fragments, fragmentAnomalies := v.extentByteRanges(inodeNumber, inode.DataExtents)
+	report.Fragments = fragments
+	report.Anomalies = append(report.Anomalies, fragmentAnomalies...)
 
 	checked, valid, crcErr := verifyInodeCRC(inode)
 	if checked && !valid {
@@ -631,77 +604,27 @@ type reportWalkItem struct {
 // This phase stays sequential by necessity: a directory has to be read before
 // its children are known. It performs no per-inode analysis, so it is cheap
 // relative to the parallel phase that follows.
+//
+// The traversal itself is [Volume.walkTree], the same one [Volume.Walk] uses,
+// so a report and a walk always cover the same inodes. Unlike Walk it keeps the
+// root, which a report has to describe, and it swallows a cancellation rather
+// than returning it: the caller re-checks ctx.Err and the partial list is still
+// worth reporting.
 func (v *Volume) discoverReportInodes(ctx context.Context, rootInode uint64, rootPath string,
 	options ReportOptions) ([]reportWalkItem, []ReportAnomaly) {
 
 	var discovered []reportWalkItem
-	var anomalies []ReportAnomaly
 
-	stack := []reportWalkItem{{inode: rootInode, path: rootPath}}
-	visited := make(map[uint64]bool, reportInitialCapacity)
-
-	for len(stack) > 0 {
-		if err := ctx.Err(); err != nil {
-			return discovered, anomalies
-		}
-		if options.MaxEntries > 0 && len(discovered) >= options.MaxEntries {
-			anomalies = append(anomalies, ReportAnomaly{
-				Code: "MAX_ENTRIES_REACHED", Severity: SeverityLow,
-				Message: fmt.Sprintf("report entry cap reached (%d)", options.MaxEntries),
+	anomalies, _ := v.walkTree(ctx, rootInode, rootPath, options.MaxEntries, false,
+		func(visit *walkVisit) error {
+			discovered = append(discovered, reportWalkItem{
+				inode:       visit.inode,
+				path:        visit.path,
+				isDirectory: visit.isDirectory,
 			})
-			break
-		}
-
-		item := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
-		if visited[item.inode] {
-			continue
-		}
-		visited[item.inode] = true
-
-		inode, err := v.OpenInode(item.inode)
-		if err != nil {
-			anomalies = append(anomalies, ReportAnomaly{
-				Code: "INODE_OPEN_FAILED", Severity: SeverityMedium,
-				Message: err.Error(), Path: item.path, Inode: item.inode,
-			})
-			continue
-		}
-		item.isDirectory = inode.IsDirectory()
-		discovered = append(discovered, item)
-
-		if !item.isDirectory {
-			continue
-		}
-
-		entries, listErr := v.ListDirectoryEntries(item.inode)
-		if listErr != nil {
-			anomalies = append(anomalies, ReportAnomaly{
-				Code: "DIRECTORY_LIST_FAILED", Severity: SeverityMedium,
-				Message: listErr.Error(), Path: item.path, Inode: item.inode,
-			})
-			continue
-		}
-
-		sort.Slice(entries, func(i, j int) bool {
-			if entries[i].Name == entries[j].Name {
-				return entries[i].InodeNumber < entries[j].InodeNumber
-			}
-			return entries[i].Name < entries[j].Name
+			return nil
 		})
 
-		for i := len(entries) - 1; i >= 0; i-- {
-			entry := entries[i]
-			if entry.Name == "." || entry.Name == ".." {
-				continue
-			}
-			stack = append(stack, reportWalkItem{
-				inode: entry.InodeNumber,
-				path:  joinPath(item.path, entry.Name),
-			})
-		}
-	}
 	return discovered, anomalies
 }
 

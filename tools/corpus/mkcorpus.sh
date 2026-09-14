@@ -50,7 +50,7 @@ require_root() {
 
 require_tools() {
 	local missing=()
-	for tool in mkfs.xfs xfs_db xfs_info xfs_io xfs_freeze setfattr truncate mknod; do
+	for tool in mkfs.xfs xfs_db xfs_info xfs_io xfs_freeze xfs_logprint setfattr truncate mknod; do
 		command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 	done
 	[ ${#missing[@]} -eq 0 ] || die "missing tools: ${missing[*]} (apt install xfsprogs attr)"
@@ -603,6 +603,63 @@ case_orphan() {
 	log "case $CASE_NAME: $(wc -l < "$dir/unlinked-inodes.txt") files deleted while open"
 }
 
+# An image whose log still holds the records of recent work.
+#
+# mkfs.xfs alone produces an empty log, and a clean unmount leaves only an
+# unmount record behind, so neither exercises anything the log parser does. The
+# freeze-and-snapshot trick the orphan case uses gives what is wanted here too:
+# the filesystem is quiesced, which pushes its transactions out to the log, and
+# the image is copied while it is still mounted, so what reaches the snapshot is
+# the log as a running system had it.
+case_dirtylog() {
+	begin_case dirtylog
+	local dir="$CORPUS_ROOT/$CASE_NAME"
+
+	# A spread of work, so the log carries more than one kind of item: inode
+	# creation, directory updates, data writes, extended attributes, truncation
+	# and deletion, which between them produce buffer, inode, inode-create and
+	# extent-free items.
+	mkdir -p "$MOUNTPOINT/journal/deep/deeper"
+	write_file "$MOUNTPOINT/journal/small.txt" 512
+	write_file "$MOUNTPOINT/journal/deep/medium.bin" $((512 * 1024))
+	write_file "$MOUNTPOINT/journal/deep/deeper/large.bin" $((8 * 1024 * 1024))
+	fill_dir "$MOUNTPOINT/journal/many" entry 64
+
+	setfattr -n user.libxfs -v journalled "$MOUNTPOINT/journal/small.txt"
+
+	# Freeing extents is what produces the extent-free items.
+	write_file "$MOUNTPOINT/journal/doomed.bin" $((2 * 1024 * 1024))
+	sync
+	rm -f "$MOUNTPOINT/journal/doomed.bin"
+	truncate -s 4096 "$MOUNTPOINT/journal/deep/medium.bin"
+
+	find "$MOUNTPOINT" -depth -exec touch -h -d "$FIXED_TIME" {} + 2>/dev/null || true
+
+	{
+		printf '# mkfs.xfs: '; mkfs.xfs -V
+		printf '# case: %s\n' "$CASE_NAME"
+		xfs_info "$MOUNTPOINT"
+	} > "$dir/geometry.txt" 2>&1
+
+	# Freezing pushes the log out and quiesces the filesystem, so the snapshot
+	# is internally consistent while still carrying the records. Copying a
+	# mounted image without it would give a torn one that is not reproducible.
+	sync
+	xfs_freeze -f "$MOUNTPOINT" || die "case $CASE_NAME: xfs_freeze -f failed"
+	cp --sparse=always "$IMAGE_PATH" "$dir/image.frozen.img"
+	xfs_freeze -u "$MOUNTPOINT" || die "case $CASE_NAME: xfs_freeze -u failed"
+
+	umount "$MOUNTPOINT"
+	mv -f "$dir/image.frozen.img" "$IMAGE_PATH"
+
+	if ! xfs_repair -n "$IMAGE_PATH" >"$dir/repair.txt" 2>&1; then
+		die "case $CASE_NAME: xfs_repair -n reported problems (see $dir/repair.txt)"
+	fi
+	sha256sum "$IMAGE_PATH" | awk '{print $1}' > "$dir/image.sha256"
+
+	log "case $CASE_NAME: done"
+}
+
 # Sparse and dense inode chunks.
 #
 # With the sparse-inodes feature the four bytes after ir_startino in an inode
@@ -673,7 +730,7 @@ case_manyag() {
 	IMAGE_SIZE="$previous_size"
 }
 
-ALL_CASES="sf block leaf node btree dirblk16k holes files names v4 v4noftype geom1k mixed damaged deleted orphan sparse nosparse manyag"
+ALL_CASES="sf block leaf node btree dirblk16k holes files names v4 v4noftype geom1k mixed damaged deleted orphan sparse nosparse manyag dirtylog"
 
 main() {
 	require_root

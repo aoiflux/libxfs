@@ -902,6 +902,9 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 	blockSize, _ := readUint32BE(data, sbOffsetBlockSize)
 	numberOfBlocks, _ := readUint64BE(data, sbOffsetDataBlocks)
 	journalBlockNumber, _ := readUint64BE(data, sbOffsetLogStart)
+	journalBlockCount, _ := readUint32BE(data, sbOffsetLogBlocks)
+	journalSectorSize, _ := readUint16BE(data, sbOffsetLogSectorSize)
+	journalStripeUnit, _ := readUint32BE(data, sbOffsetLogStripeUnit)
 	rootInode, _ := readUint64BE(data, sbOffsetRootInode)
 	allocationGroupSize, _ := readUint32BE(data, sbOffsetAGBlocks)
 	numberOfAllocationGroups, _ := readUint32BE(data, sbOffsetAGCount)
@@ -920,6 +923,12 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 
 	var volumeLabel [sbFilesystemNameLength]byte
 	copy(volumeLabel[:], data[sbOffsetFilesystemName:sbOffsetFilesystemName+sbFilesystemNameLength])
+
+	// sb_uuid predates v5 and is present on every XFS filesystem. An all-zero
+	// value is left as it is rather than rejected: it identifies nothing, but
+	// nothing else in the image depends on it either.
+	var uuid [sbUUIDLength]byte
+	copy(uuid[:], data[sbOffsetUUID:sbOffsetUUID+sbUUIDLength])
 
 	formatVersion := uint8(versionAndFlags & sbVersionMask)
 	featureFlags := versionAndFlags & sbFeatureFlagsMask
@@ -974,6 +983,7 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 	var featuresCompat, featuresReadOnly, featuresIncompat, featuresLogIncompat uint32
 	var sparseInodeAlignment uint32
 	var projectQuotaInode uint64
+	var metaUUID [sbUUIDLength]byte
 	if formatVersion == sbFormatVersion5 {
 		featuresCompat, _ = readUint32BE(data, superblockFeaturesCompatOffset)
 		featuresReadOnly, _ = readUint32BE(data, superblockFeaturesReadOnlyOffset)
@@ -983,6 +993,7 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 		// The project quota inode was added with v5; on v4 project and group
 		// quotas share sb_gquotino and this field does not exist.
 		projectQuotaInode, _ = readUint64BE(data, sbOffsetProjectQuotaInode)
+		copy(metaUUID[:], data[sbOffsetMetaUUID:sbOffsetMetaUUID+sbUUIDLength])
 
 		// An unrecognised incompatible feature changes the on-disk layout in
 		// a way this parser cannot account for. Reading on would silently
@@ -997,6 +1008,9 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 		BlockSize:                blockSize,
 		NumberOfBlocks:           numberOfBlocks,
 		JournalBlockNumber:       journalBlockNumber,
+		JournalBlockCount:        journalBlockCount,
+		JournalSectorSize:        journalSectorSize,
+		JournalStripeUnit:        journalStripeUnit,
 		RootDirectoryInodeNumber: rootInode,
 		AllocationGroupSize:      allocationGroupSize,
 		NumberOfAllocationGroups: numberOfAllocationGroups,
@@ -1007,6 +1021,8 @@ func parseSuperblock(data []byte) (*Superblock, error) {
 		DirectoryBlockSize:       directoryBlockSize,
 		VolumeLabel:              volumeLabel,
 		SecondaryFeatureFlags:    secondaryFeatureFlags,
+		UUID:                     uuid,
+		MetaUUID:                 metaUUID,
 		RelativeBlockNumberBits:  relativeBlockBits,
 		RelativeInodeNumberBits:  relativeInodeBits,
 		FeaturesCompat:           featuresCompat,
@@ -1131,6 +1147,11 @@ func parseInode(data []byte, blockSize uint32, features inodeFeatures) (*Inode, 
 	attrForkOffset := uint16(data[inodeOffsetAttributeForkShift]) * inodeAttributeForkShiftUnit
 	attrForkType := data[inodeOffsetAttributeFormat]
 
+	// di_gen sits in the 96-byte core every inode version shares, so it is read
+	// unconditionally. The minimum inode size checked above already guarantees
+	// the offset is in bounds.
+	generation, _ := readUint32BE(data, inodeOffsetGeneration)
+
 	// With the nrext64 feature the extent counters move and widen: the data
 	// fork count becomes a 64-bit value in the padding at offset 24, and the
 	// attribute fork count becomes a 32-bit value at offset 76.
@@ -1163,6 +1184,7 @@ func parseInode(data []byte, blockSize uint32, features inodeFeatures) (*Inode, 
 		AttributeExtentCount:     attrExtentCount,
 		HasBigTimestamps:         bigTime,
 		AttributesForkType:       attrForkType,
+		Generation:               generation,
 		Raw:                      append([]byte(nil), data...),
 	}
 

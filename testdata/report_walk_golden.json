@@ -1,0 +1,513 @@
+{
+  "directory_artifacts": [
+    {
+      "active_count": 4,
+      "carved_count": 0,
+      "deleted_count": 0,
+      "inode_number": 32,
+      "path": "/",
+      "record_count": 4,
+      "records": [
+        {
+          "BlockIndex": 0,
+          "Confidence": "high",
+          "ConfidenceReasons": [
+            "intact_framing"
+          ],
+          "FileType": 1,
+          "InodeNumber": 33,
+          "IsCarved": false,
+          "IsDeleted": false,
+          "Kind": "active",
+          "LogicalOffset": 0,
+          "Name": "zulu.bin",
+          "Offset": 0,
+          "RecordLength": 0
+        },
+        {
+          "BlockIndex": 0,
+          "Confidence": "high",
+          "ConfidenceReasons": [
+            "intact_framing"
+          ],
+          "FileType": 2,
+          "InodeNumber": 35,
+          "IsCarved": false,
+          "IsDeleted": false,
+          "Kind": "active",
+          "LogicalOffset": 0,
+          "Name": "mid",
+          "Offset": 0,
+          "RecordLength": 0
+        },
+        {
+          "BlockIndex": 0,
+          "Confidence": "high",
+          "ConfidenceReasons": [
+            "intact_framing"
+          ],
+          "FileType": 1,
+          "InodeNumber": 34,
+          "IsCarved": false,
+          "IsDeleted": false,
+          "Kind": "active",
+          "LogicalOffset": 0,
+          "Name": "alpha.txt",
+          "Offset": 0,
+          "RecordLength": 0
+        },
+        {
+          "BlockIndex": 0,
+          "Confidence": "high",
+          "ConfidenceReasons": [
+            "intact_framing"
+          ],
+          "FileType": 2,
+          "InodeNumber": 36,
+          "IsCarved": false,
+          "IsDeleted": false,
+          "Kind": "active",
+          "LogicalOffset": 0,
+          "Name": "empty",
+          "Offset": 0,
+          "RecordLength": 0
+        }
+      ]
+    },
+    {
+      "active_count": 0,
+      "carved_count": 0,
+      "deleted_count": 0,
+      "inode_number": 36,
+      "path": "/empty",
+      "record_count": 0,
+      "records": []
+    },
+    {
+      "active_count": 2,
+      "carved_count": 0,
+      "deleted_count": 0,
+      "inode_number": 35,
+      "path": "/mid",
+      "record_count": 2,
+      "records": [
+        {
+          "BlockIndex": 0,
+          "Confidence": "high",
+          "ConfidenceReasons": [
+            "intact_framing"
+          ],
+          "FileType": 2,
+          "InodeNumber": 37,
+          "IsCarved": false,
+          "IsDeleted": false,
+          "Kind": "active",
+          "LogicalOffset": 0,
+          "Name": "nested",
+          "Offset": 0,
+          "RecordLength": 0
+        },
+        {
+          "BlockIndex": 0,
+          "Confidence": "high",
+          "ConfidenceReasons": [
+            "intact_framing"
+          ],
+          "FileType": 1,
+          "InodeNumber": 38,
+          "IsCarved": false,
+          "IsDeleted": false,
+          "Kind": "active",
+          "LogicalOffset": 0,
+          "Name": "shared.dat",
+          "Offset": 0,
+          "RecordLength": 0
+        }
+      ]
+    },
+    {
+      "active_count": 1,
+      "carved_count": 0,
+      "deleted_count": 0,
+      "inode_number": 37,
+      "path": "/mid/nested",
+      "record_count": 1,
+      "records": [
+        {
+          "BlockIndex": 0,
+          "Confidence": "high",
+          "ConfidenceReasons": [
+            "intact_framing"
+          ],
+          "FileType": 1,
+          "InodeNumber": 38,
+          "IsCarved": false,
+          "IsDeleted": false,
+          "Kind": "active",
+          "LogicalOffset": 0,
+          "Name": "again.dat",
+          "Offset": 0,
+          "RecordLength": 0
+        }
+      ]
+    }
+  ],
+  "files": [
+    {
+      "access_time": "1970-01-01T00:00:00Z",
+      "anomalies": [
+        {
+          "code": "VERIFY_INODE_CRC_MISMATCH",
+          "inode": 32,
+          "message": "v3 inode CRC32c mismatch",
+          "severity": "high"
+        }
+      ],
+      "attributes_extent_count": 0,
+      "creation_time": "0001-01-01T00:00:00Z",
+      "data_extent_count": 0,
+      "file_mode": 16877,
+      "fork_type": 1,
+      "fragmentation": {
+        "AllocatedExtentCount": 0,
+        "DataExtentCount": 0,
+        "HasAnyFragmentationOrHoles": false,
+        "HasLogicalHoles": false,
+        "HasPhysicalFragmentation": false,
+        "InodeNumber": 32,
+        "PhysicalFragmentRuns": 0,
+        "Size": 63,
+        "SparseExtentCount": 0
+      },
+      "generation": 0,
+      "group_id": 1000,
+      "has_inline_data": true,
+      "inode_change_time": "1970-01-01T00:00:00Z",
+      "inode_number": 32,
+      "modification_time": "1970-01-01T00:00:00Z",
+      "number_of_links": 2,
+      "owner_id": 1000,
+      "path": "/",
+      "size": 63,
+      "type": "directory"
+    },
+    {
+      "access_time": "1970-01-01T00:00:34Z",
+      "anomalies": [
+        {
+          "code": "VERIFY_INODE_CRC_MISMATCH",
+          "inode": 34,
+          "message": "v3 inode CRC32c mismatch",
+          "severity": "high"
+        }
+      ],
+      "attributes_extent_count": 0,
+      "creation_time": "1970-01-01T00:00:34Z",
+      "data_extent_count": 3,
+      "file_mode": 33188,
+      "fork_type": 2,
+      "fragmentation": {
+        "AllocatedExtentCount": 2,
+        "DataExtentCount": 3,
+        "HasAnyFragmentationOrHoles": true,
+        "HasLogicalHoles": true,
+        "HasPhysicalFragmentation": true,
+        "InodeNumber": 34,
+        "PhysicalFragmentRuns": 2,
+        "Size": 12288,
+        "SparseExtentCount": 1
+      },
+      "fragments": [
+        {
+          "end_offset": 208896,
+          "is_sparse": false,
+          "is_unwritten": false,
+          "length_bytes": 4096,
+          "logical_block_number": 0,
+          "number_of_blocks": 1,
+          "physical_block_number": 50,
+          "start_offset": 204800
+        },
+        {
+          "end_offset": 0,
+          "is_sparse": true,
+          "is_unwritten": false,
+          "length_bytes": 4096,
+          "logical_block_number": 1,
+          "number_of_blocks": 1,
+          "physical_block_number": 0,
+          "start_offset": 0
+        },
+        {
+          "end_offset": 229376,
+          "is_sparse": false,
+          "is_unwritten": false,
+          "length_bytes": 4096,
+          "logical_block_number": 2,
+          "number_of_blocks": 1,
+          "physical_block_number": 55,
+          "start_offset": 225280
+        }
+      ],
+      "generation": 238,
+      "group_id": 1000,
+      "has_inline_data": false,
+      "inode_change_time": "1970-01-01T00:00:34Z",
+      "inode_number": 34,
+      "modification_time": "1970-01-01T00:00:34Z",
+      "number_of_links": 2,
+      "owner_id": 1000,
+      "path": "/alpha.txt",
+      "size": 12288,
+      "type": "file"
+    },
+    {
+      "access_time": "1970-01-01T00:00:00Z",
+      "anomalies": [
+        {
+          "code": "VERIFY_INODE_CRC_MISMATCH",
+          "inode": 36,
+          "message": "v3 inode CRC32c mismatch",
+          "severity": "high"
+        }
+      ],
+      "attributes_extent_count": 0,
+      "creation_time": "0001-01-01T00:00:00Z",
+      "data_extent_count": 0,
+      "file_mode": 16877,
+      "fork_type": 1,
+      "fragmentation": {
+        "AllocatedExtentCount": 0,
+        "DataExtentCount": 0,
+        "HasAnyFragmentationOrHoles": false,
+        "HasLogicalHoles": false,
+        "HasPhysicalFragmentation": false,
+        "InodeNumber": 36,
+        "PhysicalFragmentRuns": 0,
+        "Size": 6,
+        "SparseExtentCount": 0
+      },
+      "generation": 0,
+      "group_id": 1000,
+      "has_inline_data": true,
+      "inode_change_time": "1970-01-01T00:00:00Z",
+      "inode_number": 36,
+      "modification_time": "1970-01-01T00:00:00Z",
+      "number_of_links": 2,
+      "owner_id": 1000,
+      "path": "/empty",
+      "size": 6,
+      "type": "directory"
+    },
+    {
+      "access_time": "1970-01-01T00:00:00Z",
+      "anomalies": [
+        {
+          "code": "VERIFY_INODE_CRC_MISMATCH",
+          "inode": 35,
+          "message": "v3 inode CRC32c mismatch",
+          "severity": "high"
+        }
+      ],
+      "attributes_extent_count": 0,
+      "creation_time": "0001-01-01T00:00:00Z",
+      "data_extent_count": 0,
+      "file_mode": 16877,
+      "fork_type": 1,
+      "fragmentation": {
+        "AllocatedExtentCount": 0,
+        "DataExtentCount": 0,
+        "HasAnyFragmentationOrHoles": false,
+        "HasLogicalHoles": false,
+        "HasPhysicalFragmentation": false,
+        "InodeNumber": 35,
+        "PhysicalFragmentRuns": 0,
+        "Size": 38,
+        "SparseExtentCount": 0
+      },
+      "generation": 0,
+      "group_id": 1000,
+      "has_inline_data": true,
+      "inode_change_time": "1970-01-01T00:00:00Z",
+      "inode_number": 35,
+      "modification_time": "1970-01-01T00:00:00Z",
+      "number_of_links": 2,
+      "owner_id": 1000,
+      "path": "/mid",
+      "size": 38,
+      "type": "directory"
+    },
+    {
+      "access_time": "1970-01-01T00:00:00Z",
+      "anomalies": [
+        {
+          "code": "VERIFY_INODE_CRC_MISMATCH",
+          "inode": 37,
+          "message": "v3 inode CRC32c mismatch",
+          "severity": "high"
+        }
+      ],
+      "attributes_extent_count": 0,
+      "creation_time": "0001-01-01T00:00:00Z",
+      "data_extent_count": 0,
+      "file_mode": 16877,
+      "fork_type": 1,
+      "fragmentation": {
+        "AllocatedExtentCount": 0,
+        "DataExtentCount": 0,
+        "HasAnyFragmentationOrHoles": false,
+        "HasLogicalHoles": false,
+        "HasPhysicalFragmentation": false,
+        "InodeNumber": 37,
+        "PhysicalFragmentRuns": 0,
+        "Size": 23,
+        "SparseExtentCount": 0
+      },
+      "generation": 0,
+      "group_id": 1000,
+      "has_inline_data": true,
+      "inode_change_time": "1970-01-01T00:00:00Z",
+      "inode_number": 37,
+      "modification_time": "1970-01-01T00:00:00Z",
+      "number_of_links": 2,
+      "owner_id": 1000,
+      "path": "/mid/nested",
+      "size": 23,
+      "type": "directory"
+    },
+    {
+      "access_time": "1970-01-01T00:00:38Z",
+      "anomalies": [
+        {
+          "code": "VERIFY_INODE_CRC_MISMATCH",
+          "inode": 38,
+          "message": "v3 inode CRC32c mismatch",
+          "severity": "high"
+        }
+      ],
+      "attributes_extent_count": 0,
+      "creation_time": "1970-01-01T00:00:38Z",
+      "data_extent_count": 1,
+      "file_mode": 33188,
+      "fork_type": 2,
+      "fragmentation": {
+        "AllocatedExtentCount": 1,
+        "DataExtentCount": 1,
+        "HasAnyFragmentationOrHoles": false,
+        "HasLogicalHoles": false,
+        "HasPhysicalFragmentation": false,
+        "InodeNumber": 38,
+        "PhysicalFragmentRuns": 1,
+        "Size": 4096,
+        "SparseExtentCount": 0
+      },
+      "fragments": [
+        {
+          "end_offset": 249856,
+          "is_sparse": false,
+          "is_unwritten": false,
+          "length_bytes": 4096,
+          "logical_block_number": 0,
+          "number_of_blocks": 1,
+          "physical_block_number": 60,
+          "start_offset": 245760
+        }
+      ],
+      "generation": 266,
+      "group_id": 1000,
+      "has_inline_data": false,
+      "inode_change_time": "1970-01-01T00:00:38Z",
+      "inode_number": 38,
+      "modification_time": "1970-01-01T00:00:38Z",
+      "number_of_links": 2,
+      "owner_id": 1000,
+      "path": "/mid/nested/again.dat",
+      "size": 4096,
+      "type": "file"
+    },
+    {
+      "access_time": "1970-01-01T00:00:33Z",
+      "anomalies": [
+        {
+          "code": "VERIFY_INODE_CRC_MISMATCH",
+          "inode": 33,
+          "message": "v3 inode CRC32c mismatch",
+          "severity": "high"
+        }
+      ],
+      "attributes_extent_count": 0,
+      "creation_time": "1970-01-01T00:00:33Z",
+      "data_extent_count": 1,
+      "file_mode": 33188,
+      "fork_type": 2,
+      "fragmentation": {
+        "AllocatedExtentCount": 1,
+        "DataExtentCount": 1,
+        "HasAnyFragmentationOrHoles": false,
+        "HasLogicalHoles": false,
+        "HasPhysicalFragmentation": false,
+        "InodeNumber": 33,
+        "PhysicalFragmentRuns": 1,
+        "Size": 8192,
+        "SparseExtentCount": 0
+      },
+      "fragments": [
+        {
+          "end_offset": 172032,
+          "is_sparse": false,
+          "is_unwritten": false,
+          "length_bytes": 8192,
+          "logical_block_number": 0,
+          "number_of_blocks": 2,
+          "physical_block_number": 40,
+          "start_offset": 163840
+        }
+      ],
+      "generation": 231,
+      "group_id": 1000,
+      "has_inline_data": false,
+      "inode_change_time": "1970-01-01T00:00:33Z",
+      "inode_number": 33,
+      "modification_time": "1970-01-01T00:00:33Z",
+      "number_of_links": 2,
+      "owner_id": 1000,
+      "path": "/zulu.bin",
+      "size": 8192,
+      "type": "file"
+    }
+  ],
+  "provenance": {
+    "coverage": [
+      "geometry_sanity",
+      "v5_superblock_crc32c",
+      "v3_inode_crc32c"
+    ],
+    "inode_crc_checked": true,
+    "superblock_crc_checked": true,
+    "verification_mode": "best_effort"
+  },
+  "root_path": "/",
+  "volume": {
+    "allocation_group_size": 256,
+    "anomalies": [
+      {
+        "code": "VERIFY_SUPERBLOCK_CRC_MISMATCH",
+        "message": "v5 superblock CRC32c mismatch",
+        "severity": "high"
+      }
+    ],
+    "block_size": 4096,
+    "directory_block_size": 4096,
+    "format_version": 5,
+    "inode_size": 256,
+    "metadata_uuid": "30313233-3435-3637-3839-3a3b3c3d3e3f",
+    "number_of_allocation_groups": 1,
+    "number_of_blocks": 256,
+    "root_directory_inode": 32,
+    "superblock_crc_checked": true,
+    "superblock_crc_valid": false,
+    "type": "XFS",
+    "volume_label": "FIXTURE",
+    "volume_uuid": "30313233-3435-3637-3839-3a3b3c3d3e3f"
+  }
+}
