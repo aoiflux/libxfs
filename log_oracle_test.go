@@ -123,7 +123,16 @@ func TestCorpusLogGeometryMatchesOracle(t *testing.T) {
 
 // logprintLSN matches the "cycle: N	version: M	lsn: A,B" line xfs_logprint
 // writes for each record header.
-var logprintLSN = regexp.MustCompile(`lsn:\s*(?:0x)?([0-9a-fA-F]+)\s*,\s*(?:0x)?([0-9a-fA-F]+)`)
+//
+// Both halves are decimal: xfs_logprint prints them with %d, and prints the hex
+// form only in its "LOG REC AT LSN cycle N block M (0x..., 0x...)" line, where
+// it is parenthesised and prefixed. Reading them as hex costs nothing on the
+// small numbers and silently moves the large ones, so block 58 becomes 88 and
+// block 101 becomes 257 - values that look like plausible log blocks and are
+// simply not the ones the oracle named. The prefix is still accepted so that a
+// future xfsprogs switching to hex fails to match nothing rather than matching
+// wrongly.
+var logprintLSN = regexp.MustCompile(`lsn:\s*(0x[0-9a-fA-F]+|[0-9]+)\s*,\s*(0x[0-9a-fA-F]+|[0-9]+)`)
 
 // oracleLogLSNs reads the record sequence numbers out of xfs_logprint output.
 func oracleLogLSNs(path string) ([]LSN, bool) {
@@ -138,8 +147,8 @@ func oracleLogLSNs(path string) ([]LSN, bool) {
 		if match == nil {
 			continue
 		}
-		cycle, cycleErr := strconv.ParseUint(match[1], 16, 32)
-		block, blockErr := strconv.ParseUint(match[2], 16, 32)
+		cycle, cycleErr := strconv.ParseUint(match[1], 0, 32)
+		block, blockErr := strconv.ParseUint(match[2], 0, 32)
 		if cycleErr != nil || blockErr != nil {
 			continue
 		}

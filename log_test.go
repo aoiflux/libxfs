@@ -377,3 +377,149 @@ func TestLSNOrdering(t *testing.T) {
 		t.Errorf("round trip through Packed gave %v, want %v", got, later)
 	}
 }
+
+// TestLogClearedBlocksAreNotRecords checks that the stamp mkfs.xfs writes over
+// a fresh log is recognised for what it is.
+//
+// Every block of a newly made log holds a well-formed record header with cycle
+// zero. They outnumber the real records by four or five orders of magnitude, so
+// returning them would bury the log's actual contents, and checksumming them
+// would report a failure on every one: the field is zero because nothing ever
+// wrote a record there. Only a real image shows this - a fixture that writes
+// only the records it means to test has nothing in between them.
+func TestLogClearedBlocksAreNotRecords(t *testing.T) {
+	image, offset := newLogFixture(t)
+
+	next := image.writeLogRecord(t, offset, fixtureLogRecord{
+		cycle: 1, lsnBlock: 0, corruptPayloadByte: -1,
+		operations: []fixtureLogOperation{
+			{transactionID: 1, clientID: fixtureClientTransaction, payload: []byte("real")},
+		},
+	})
+	// The cleared run sits between two real records, so a scan that stops at
+	// the first one it meets fails this too.
+	next = image.writeClearedLogBlocks(next, 2, 16)
+	image.writeLogRecord(t, next, fixtureLogRecord{
+		cycle: 1, lsnBlock: 18, corruptPayloadByte: -1,
+		operations: []fixtureLogOperation{
+			{transactionID: 2, clientID: fixtureClientTransaction, payload: []byte("also real")},
+		},
+	})
+
+	volume := image.open(t)
+	defer volume.Close()
+
+	scan, err := volume.LogRecordsWithOptions(context.Background(), LogOptions{})
+	if err != nil {
+		t.Fatalf("LogRecordsWithOptions failed: %v", err)
+	}
+
+	if len(scan.Records) != 2 {
+		for _, record := range scan.Records {
+			t.Logf("record %s len=%d", record.LSN, record.LengthBytes)
+		}
+		t.Fatalf("found %d records, want the 2 real ones", len(scan.Records))
+	}
+	if scan.ClearedBlocks != 16 {
+		t.Errorf("counted %d cleared blocks, want 16", scan.ClearedBlocks)
+	}
+	for _, record := range scan.Records {
+		if record.LSN.Cycle == 0 {
+			t.Errorf("record %s came from a cleared block", record.LSN)
+		}
+		if record.ChecksumChecked && !record.ChecksumValid {
+			t.Errorf("record %s failed its checksum", record.LSN)
+		}
+	}
+}
+
+// TestLogZeroChecksumIsNotAMismatch checks that a record written without a
+// checksum is not reported as one that failed.
+//
+// mkfs.xfs leaves h_crc zero on the unmount record it lays down when it formats
+// the log, and the kernel special-cases exactly that. Treating zero as a value
+// to compare against puts a corruption anomaly on every freshly made image.
+func TestLogZeroChecksumIsNotAMismatch(t *testing.T) {
+	image, offset := newLogFixture(t)
+
+	next := image.writeLogRecord(t, offset, fixtureLogRecord{
+		cycle: 1, lsnBlock: 0, corruptPayloadByte: -1,
+		operations: []fixtureLogOperation{
+			{transactionID: 1, clientID: fixtureClientTransaction, payload: []byte("unsummed")},
+		},
+	})
+	// Clear the checksum the builder just wrote, which is what mkfs leaves.
+	image.writeAt(offset+fixtureLogOffCRC, []byte{0, 0, 0, 0})
+
+	image.writeLogRecord(t, next, fixtureLogRecord{
+		cycle: 1, lsnBlock: 2, corruptPayloadByte: -1,
+		operations: []fixtureLogOperation{
+			{transactionID: 2, clientID: fixtureClientTransaction, payload: []byte("summed")},
+		},
+	})
+
+	volume := image.open(t)
+	defer volume.Close()
+
+	records, err := volume.LogRecords(context.Background())
+	if err != nil {
+		t.Fatalf("LogRecords failed: %v", err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("found %d records, want 2", len(records))
+	}
+
+	if records[0].ChecksumChecked {
+		t.Error("a record with no checksum was reported as checksummed")
+	}
+	for _, anomaly := range records[0].Anomalies {
+		if anomaly.Code == "LOG_RECORD_CRC_MISMATCH" {
+			t.Error("a record with no checksum was reported as failing one")
+		}
+	}
+	if !records[1].ChecksumChecked || !records[1].ChecksumValid {
+		t.Errorf("the record that does carry a checksum: checked=%v valid=%v",
+			records[1].ChecksumChecked, records[1].ChecksumValid)
+	}
+}
+
+// TestLogChecksumIgnoresUncoveredExtensionHeaders checks a record shorter than
+// the log buffer it was written into.
+//
+// h_size decides how many extension header blocks lie between the header and
+// the payload, and is the same for every record in the log. h_len decides how
+// many of them the checksum covers, and differs per record. The two agree only
+// while the buffer is no larger than 32 KiB, which is the default and so the
+// only case the rest of these tests reach.
+func TestLogChecksumIgnoresUncoveredExtensionHeaders(t *testing.T) {
+	image, offset := newLogFixture(t)
+
+	// A 256 KiB buffer puts seven extension header blocks on disk, while a
+	// payload this short covers none of them.
+	image.writeLogRecord(t, offset, fixtureLogRecord{
+		cycle: 1, lsnBlock: 0, sizeBytes: 256 * 1024, corruptPayloadByte: -1,
+		operations: []fixtureLogOperation{
+			{transactionID: 1, clientID: fixtureClientTransaction, payload: []byte("short")},
+		},
+	})
+
+	volume := image.open(t)
+	defer volume.Close()
+
+	records, err := volume.LogRecords(context.Background())
+	if err != nil {
+		t.Fatalf("LogRecords failed: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("found %d records, want 1", len(records))
+	}
+	if !records[0].ChecksumChecked || !records[0].ChecksumValid {
+		t.Errorf("checked=%v valid=%v: the checksum covered extension headers "+
+			"that this record's length does not reach",
+			records[0].ChecksumChecked, records[0].ChecksumValid)
+	}
+	if len(records[0].Operations) != 1 {
+		t.Errorf("decoded %d operations, want 1; the payload was not found where "+
+			"h_size puts it", len(records[0].Operations))
+	}
+}

@@ -231,7 +231,7 @@ inodes, err := volume.ChangedInodes(ctx)       // inodes modified
 the transactions spread across it, down to the items naming changed buffers,
 inodes, newly created inode chunks and freed extents.
 
-Three properties matter before relying on it:
+Four properties matter before relying on it:
 
 - **The log is circular.** It holds recent history only, and records from an
   earlier pass around it survive in the gaps. Those are returned too, ordered by
@@ -243,6 +243,12 @@ Three properties matter before relying on it:
   a cycle and a block — and no wall-clock time. Records can be ordered exactly
   against each other and cannot be dated. A journal such as ext4's jbd2 supports
   questions this one does not.
+- **Most of a log is not records.** `mkfs.xfs` stamps an empty header into every
+  block of a fresh log, so that the kernel's head-and-tail search reads something
+  well-formed wherever it looks. Those blocks carry cycle zero, which no written
+  record ever does, and are counted in `LogScan.ClearedBlocks` rather than
+  returned — the difference between a log that was quiet and one whose records
+  were overwritten.
 
 The log is read, never replayed. An unmount record in the log is also direct
 evidence that the image was captured after a clean unmount rather than from a

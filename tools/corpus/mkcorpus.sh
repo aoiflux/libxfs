@@ -90,8 +90,20 @@ begin_case() {
 	grep -v 'deprecated' "$dir/mkfs.log" >&2 || true
 
 	mkdir -p "$MOUNTPOINT"
-	mount -o loop "$IMAGE_PATH" "$MOUNTPOINT"
-	log "case $CASE_NAME: mounted"
+
+	# CASE_MOUNT_OPTIONS lets a case ask for mount options that change what
+	# reaches the image rather than how it is formatted. It is consumed here and
+	# cleared, so it applies to exactly the case that set it and cannot leak
+	# into the next one through a shared global.
+	local options="loop"
+	if [ -n "${CASE_MOUNT_OPTIONS:-}" ]; then
+		options="loop,$CASE_MOUNT_OPTIONS"
+		printf '%s\n' "$CASE_MOUNT_OPTIONS" > "$dir/mount.options"
+	fi
+	CASE_MOUNT_OPTIONS=""
+
+	mount -o "$options" "$IMAGE_PATH" "$MOUNTPOINT"
+	log "case $CASE_NAME: mounted ($options)"
 }
 
 # end_case pins timestamps, unmounts, and records geometry.
@@ -613,12 +625,47 @@ case_orphan() {
 # the log as a running system had it.
 case_dirtylog() {
 	begin_case dirtylog
-	local dir="$CORPUS_ROOT/$CASE_NAME"
+	journal_workload
+	snapshot_dirty_log
+}
 
-	# A spread of work, so the log carries more than one kind of item: inode
-	# creation, directory updates, data writes, extended attributes, truncation
-	# and deletion, which between them produce buffer, inode, inode-create and
-	# extent-free items.
+# A log whose buffer is larger than one header's worth of cycle data.
+#
+# Everything above runs at the default 32 KiB log buffer, where a record header
+# occupies exactly one basic block and its h_cycle_data table describes the
+# whole payload. At 256 KiB it does not: the header is followed by extension
+# header blocks, the payload starts further into the record than the default
+# case ever puts it, and the cycle stuffing past the first 32 KiB is saved in
+# those extension blocks rather than in the header. The record checksum also
+# stops agreeing with the on-disk header count, because how many extension
+# headers lie on disk follows the buffer size while how many the checksum covers
+# follows each record's own length.
+#
+# None of that is reachable at the default size, so without this case the whole
+# extension-header path is exercised only by fixtures written from the same
+# reading of the format as the parser.
+case_logbuf256k() {
+	CASE_MOUNT_OPTIONS="logbsize=256k"
+	begin_case logbuf256k -l size=64m
+	journal_workload
+
+	# Wider work than the default case: a big log buffer only produces big
+	# records if there are big transactions to pack into one, and a record has
+	# to pass 32 KiB before it covers an extension header at all.
+	fill_dir "$MOUNTPOINT/journal/wide" w 4000
+	local i
+	for i in $(seq 1 8); do
+		fill_dir "$MOUNTPOINT/journal/burst$i" b 500
+	done
+
+	snapshot_dirty_log
+}
+
+# journal_workload puts a spread of work through a mounted filesystem, so that
+# its log carries more than one kind of item: inode creation, directory updates,
+# data writes, extended attributes, truncation and deletion, which between them
+# produce buffer, inode, inode-create and extent-free items.
+journal_workload() {
 	mkdir -p "$MOUNTPOINT/journal/deep/deeper"
 	write_file "$MOUNTPOINT/journal/small.txt" 512
 	write_file "$MOUNTPOINT/journal/deep/medium.bin" $((512 * 1024))
@@ -632,6 +679,12 @@ case_dirtylog() {
 	sync
 	rm -f "$MOUNTPOINT/journal/doomed.bin"
 	truncate -s 4096 "$MOUNTPOINT/journal/deep/medium.bin"
+}
+
+# snapshot_dirty_log freezes the mounted filesystem and keeps the image as it
+# stands, log and all, rather than as unmounting would leave it.
+snapshot_dirty_log() {
+	local dir="$CORPUS_ROOT/$CASE_NAME"
 
 	find "$MOUNTPOINT" -depth -exec touch -h -d "$FIXED_TIME" {} + 2>/dev/null || true
 
@@ -652,9 +705,20 @@ case_dirtylog() {
 	umount "$MOUNTPOINT"
 	mv -f "$dir/image.frozen.img" "$IMAGE_PATH"
 
-	if ! xfs_repair -n "$IMAGE_PATH" >"$dir/repair.txt" 2>&1; then
+	# xfs_repair -n exits non-zero on this image by design: it refuses to vouch
+	# for a filesystem whose log it has not replayed, and an unreplayed log is
+	# exactly what the case exists to capture. Accepting that is not the same as
+	# accepting any failure, so the alert has to be the reason it failed --
+	# anything else is a real problem with the image. A clean exit is a failure
+	# too: it would mean the freeze flushed everything and the log holds nothing,
+	# leaving the case vacuous rather than merely unbuilt.
+	if xfs_repair -n "$IMAGE_PATH" >"$dir/repair.txt" 2>&1; then
+		die "case $CASE_NAME: the log carries no unreplayed changes, so this case tests nothing"
+	fi
+	if ! grep -q "valuable metadata changes in a log" "$dir/repair.txt"; then
 		die "case $CASE_NAME: xfs_repair -n reported problems (see $dir/repair.txt)"
 	fi
+	log "case $CASE_NAME: xfs_repair -n confirms the log carries unreplayed changes"
 	sha256sum "$IMAGE_PATH" | awk '{print $1}' > "$dir/image.sha256"
 
 	log "case $CASE_NAME: done"
@@ -730,7 +794,7 @@ case_manyag() {
 	IMAGE_SIZE="$previous_size"
 }
 
-ALL_CASES="sf block leaf node btree dirblk16k holes files names v4 v4noftype geom1k mixed damaged deleted orphan sparse nosparse manyag dirtylog"
+ALL_CASES="sf block leaf node btree dirblk16k holes files names v4 v4noftype geom1k mixed damaged deleted orphan sparse nosparse manyag dirtylog logbuf256k"
 
 main() {
 	require_root

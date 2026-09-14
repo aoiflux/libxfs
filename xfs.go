@@ -114,13 +114,16 @@
 // to the spans of the volume that were rewritten — a changed-block list obtained
 // without walking a single directory.
 //
-// Three things are worth knowing before relying on it. The log is circular, so
+// Four things are worth knowing before relying on it. The log is circular, so
 // it holds only recent history and records from an earlier pass survive in it;
 // they are returned too, ordered by [LSN], because a stale record is still
 // something the filesystem wrote. A transaction with no commit region never took
-// effect, and is reported as such rather than as a change. And an XFS log record
+// effect, and is reported as such rather than as a change. An XFS log record
 // carries a sequence number and no wall-clock time at all, so its records can be
-// ordered exactly but not dated.
+// ordered exactly but not dated. And most of a log is usually not records at
+// all: mkfs.xfs stamps every block of it with an empty header, which is counted
+// in [LogScan.ClearedBlocks] rather than returned, so a log holding five records
+// and a hundred thousand untouched blocks reports exactly that.
 //
 // Nothing here replays the log. An unreadable image stays unreadable; this
 // reports what the log says, and never applies it.

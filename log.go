@@ -168,8 +168,16 @@ type LogScan struct {
 	EndOffset   uint64 `json:"end_offset"`
 	// Truncated says the scan stopped at MaxRecords rather than at the end of
 	// the log, so Records is not the whole of it.
-	Truncated bool            `json:"truncated"`
-	Anomalies []ReportAnomaly `json:"anomalies,omitempty"`
+	Truncated bool `json:"truncated"`
+	// ClearedBlocks counts the basic blocks holding a cleared record stamp:
+	// a well-formed header with cycle zero, which mkfs.xfs writes across the
+	// whole log so that the kernel's head-and-tail search has something to
+	// read. They are not records and are not returned as any, but their number
+	// says how much of the log has never been written to, which is the
+	// difference between a log that was quiet and one whose records were
+	// overwritten.
+	ClearedBlocks uint64          `json:"cleared_blocks"`
+	Anomalies     []ReportAnomaly `json:"anomalies,omitempty"`
 }
 
 // HasUnmountRecord reports whether the scan found a clean-unmount record.
@@ -379,6 +387,18 @@ func (v *Volume) readLogRecord(offset, regionEnd int64, options LogOptions,
 		return LogRecord{}, 0, true, false
 	}
 
+	// mkfs.xfs stamps a header into every basic block of a fresh log, carrying
+	// cycle zero and no payload, so that the kernel's head-and-tail search
+	// reads a well-formed block wherever it looks. The first real cycle is one
+	// and cycles only ever climb, so cycle zero says this block has never held
+	// a record. Returning these would bury the real records under thousands of
+	// empty ones and fail a checksum that was never written; xfs_logprint
+	// skips them for the same reason, calling them cleared blocks.
+	if cycle, _ := readUint32BE(header, xlogOffsetCycle); cycle == 0 {
+		scan.ClearedBlocks++
+		return LogRecord{}, 0, true, false
+	}
+
 	lengthBytes, _ := readUint32BE(header, xlogOffsetLength)
 	if lengthBytes > maxLogRecordPayloadBytes {
 		scan.Anomalies = append(scan.Anomalies, ReportAnomaly{
@@ -573,6 +593,15 @@ func (v *Volume) verifyLogRecordChecksum(record *LogRecord, header []byte,
 
 	record.Checksum = binary.LittleEndian.Uint32(header[xlogOffsetChecksum : xlogOffsetChecksum+4])
 
+	// A zero checksum means the record was written without one, not that it
+	// failed. mkfs.xfs leaves the field zero on the unmount record it lays down
+	// when it formats the log, and the kernel special-cases exactly this: it
+	// treats a zero h_crc as valid even on a v5 filesystem. Reporting it as a
+	// mismatch would put a corruption anomaly on every freshly made image.
+	if record.Checksum == 0 {
+		return
+	}
+
 	working := make([]byte, xlogHeaderStructSize)
 	copy(working, header[:xlogHeaderStructSize])
 	for i := 0; i < 4; i++ {
@@ -581,7 +610,16 @@ func (v *Volume) verifyLogRecordChecksum(record *LogRecord, header []byte,
 
 	table := crc32.MakeTable(crc32.Castagnoli)
 	sum := crc32.Checksum(working, table)
-	for _, extension := range extensionHeaders {
+
+	// How many extension headers lie on disk follows h_size, the log buffer
+	// size, and is the same for every record in the log. How many the checksum
+	// covers follows this record's own h_len. The two agree only while the
+	// buffer is no larger than one header's worth of cycle data, so on a log
+	// mounted with a bigger logbsize every short record would otherwise be
+	// summed over extension headers that its checksum does not include.
+	covered := (len(payload) + xlogHeaderCycleSize - 1) / xlogHeaderCycleSize
+	for i := 1; i < covered && i-1 < len(extensionHeaders); i++ {
+		extension := extensionHeaders[i-1]
 		if len(extension) < xlogExtHeaderStructSize {
 			return
 		}

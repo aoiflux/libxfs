@@ -41,7 +41,14 @@ const (
 	xlogHeaderSize = diskBlockSize
 	// xlogHeaderStructSize is sizeof(xlog_rec_header), the span the record
 	// checksum covers.
-	xlogHeaderStructSize = 324
+	//
+	// The fields stop at 324: h_size is the last one, a uint32 at 320. The
+	// structure does not, because h_lsn and h_tail_lsn are 64-bit and so align
+	// it to eight, which pads it out to 328. The checksum is seeded with
+	// sizeof(), so those four padding bytes -- zero on every image, but part of
+	// the span -- are covered too, and stopping at 324 gives a plausible wrong
+	// answer for every record on a real filesystem.
+	xlogHeaderStructSize = 328
 
 	// xlogHeaderCycleSize is how much payload one header's worth of cycle data
 	// describes. A record longer than this carries extension headers.

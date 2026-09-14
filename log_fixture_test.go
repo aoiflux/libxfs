@@ -38,7 +38,13 @@ const (
 	fixtureLogOffFormat    = 300
 	fixtureLogOffUUID      = 304
 	fixtureLogOffSize      = 320
-	fixtureLogHeaderStruct = 324
+	// The last field ends at 324; the structure ends at 328, because the two
+	// 64-bit LSN fields align it to eight and it is padded out to match. The
+	// kernel seeds the record checksum with sizeof(), so the padding counts.
+	// This fixture said 324 for as long as the parser did, and the two agreed
+	// with each other on every synthetic image while disagreeing with every
+	// record mkfs.xfs has ever written.
+	fixtureLogHeaderStruct = 328
 
 	// xlog_rec_ext_header field offsets.
 	fixtureLogExtOffCycleData = 4
@@ -177,12 +183,18 @@ func (f *fixtureImage) writeLogRecord(t testing.TB, offset uint64, record fixtur
 		binary.BigEndian.PutUint32(stuffed[at:at+4], record.cycle)
 	}
 
-	// The checksum covers the header with its own field zeroed, then each
-	// extension header, then the payload as written — stuffing included.
+	// The checksum covers the header with its own field zeroed, then the
+	// extension headers, then the payload as written — stuffing included.
+	//
+	// How many extension headers it covers follows this record's own length,
+	// not h_size: h_size decides how many blocks sit between the header and the
+	// payload on disk, and a record shorter than the log buffer leaves some of
+	// them out of its checksum entirely.
 	table := crc32.MakeTable(crc32.Castagnoli)
 	sum := crc32.Checksum(header[:fixtureLogHeaderStruct], table)
-	for _, extension := range extensions {
-		sum = crc32.Update(sum, table, extension[:fixtureLogExtHeaderStruct])
+	covered := (int(length) + fixtureCycleBlockSize - 1) / fixtureCycleBlockSize
+	for i := 1; i < covered && i-1 < len(extensions); i++ {
+		sum = crc32.Update(sum, table, extensions[i-1][:fixtureLogExtHeaderStruct])
 	}
 	sum = crc32.Update(sum, table, stuffed[:length])
 	binary.LittleEndian.PutUint32(header[fixtureLogOffCRC:], sum)
@@ -198,6 +210,30 @@ func (f *fixtureImage) writeLogRecord(t testing.TB, offset uint64, record fixtur
 	f.writeAt(offset+uint64(headerBlocks)*fixtureBasicBlock, stuffed)
 
 	return offset + uint64(headerBlocks+payloadBlocks)*fixtureBasicBlock
+}
+
+// writeClearedLogBlocks lays down the stamp mkfs.xfs writes across a fresh log:
+// a well-formed record header in every basic block, carrying cycle zero, no
+// payload and no checksum, so that the kernel's head-and-tail search reads
+// something valid wherever it looks.
+//
+// These are the overwhelming majority of the blocks in any real log — a 64 MiB
+// log holds over a hundred thousand of them — so a reader that mistakes them
+// for records buries the handful of real ones and reports a checksum failure on
+// each. It returns the offset just past the blocks it wrote.
+func (f *fixtureImage) writeClearedLogBlocks(offset uint64, firstBlock, count uint32) uint64 {
+	for i := uint32(0); i < count; i++ {
+		header := make([]byte, fixtureBasicBlock)
+		binary.BigEndian.PutUint32(header[fixtureLogOffMagic:], fixtureLogMagic)
+		binary.BigEndian.PutUint32(header[fixtureLogOffCycle:], 0)
+		binary.BigEndian.PutUint32(header[fixtureLogOffVersion:], fixtureLogVersion2)
+		binary.BigEndian.PutUint32(header[fixtureLogOffLength:], 0)
+		// The LSN carries cycle zero and the block's own number, which is what
+		// makes it read as never written rather than as a torn record.
+		binary.BigEndian.PutUint64(header[fixtureLogOffLSN:], uint64(firstBlock+i))
+		f.writeAt(offset+uint64(i)*fixtureBasicBlock, header)
+	}
+	return offset + uint64(count)*fixtureBasicBlock
 }
 
 // buildFixtureLogPayload frames operations the way a record body holds them.
