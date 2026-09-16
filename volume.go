@@ -27,6 +27,11 @@ type Volume struct {
 	reader       io.ReaderAt
 	sourceCloser io.Closer
 
+	// baseOffset is where the volume begins inside the reader. It is set once
+	// at open and never written again, so it needs no lock. See options.go for
+	// the coordinate system it defines and the two boundaries it is applied at.
+	baseOffset int64
+
 	sb      *Superblock
 	ioh     ioHandle
 	agInode []InodeInformation

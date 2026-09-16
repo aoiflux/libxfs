@@ -1,5 +1,7 @@
 package libxfs
 
+import "math"
+
 // Concurrency-safety layer for Volume.
 //
 // # Model
@@ -31,7 +33,14 @@ package libxfs
 // alias cached storage and must be treated as read-only; copy them before
 // modifying.
 
-// readAt reads len(buf) bytes at off from the backing reader.
+// readAt reads len(buf) bytes at a volume-relative offset.
+//
+// This is the I/O boundary, and the one place the base offset is applied on the
+// way down: off is where the structure sits inside the filesystem, and
+// off+baseOffset is where it sits inside the reader. Every read in this package
+// funnels through here, so no caller has to know the difference - and no
+// internal offset carries the base, which is what keeps the bounds checks
+// expressed against sb_dblocks and sb_agblocks meaningful.
 //
 // It holds the state lock for the duration, which is what prevents Close from
 // releasing the reader underneath an in-flight read.
@@ -41,6 +50,12 @@ func (v *Volume) readAt(buf []byte, off int64) error {
 
 	if v.closed {
 		return ErrVolumeClosed
+	}
+	if v.baseOffset != 0 {
+		if off > math.MaxInt64-v.baseOffset {
+			return wrapParseError(off, "base_offset", ErrInvalidOption)
+		}
+		off += v.baseOffset
 	}
 	return readAtFull(v.reader, buf, off)
 }

@@ -10,6 +10,24 @@ import (
 	"time"
 )
 
+// ReportSchemaVersion is the schema version stamped on every report this
+// package produces, as [XFSReport.SchemaVersion].
+//
+// It is incremented when a field is removed, renamed, or changes meaning -
+// anything that could make a consumer written against an earlier version read a
+// document wrongly. Adding a field does not increment it, because a consumer
+// that ignores unknown fields is unaffected by one.
+const ReportSchemaVersion = 1
+
+// Version is the version of this library, stamped on every report as
+// [ReportProvenance.LibraryVersion].
+//
+// It is a constant maintained at release time rather than something read from
+// build metadata, because debug.ReadBuildInfo reports "(devel)" for the main
+// module - which is what libxfs is whenever its own tests or examples produce a
+// report, exactly the documents that most need to say where they came from.
+const Version = "v0.5.0"
+
 // VerificationMode defines how report generation handles verification failures.
 type VerificationMode string
 
@@ -21,7 +39,15 @@ const (
 )
 
 // ReportProvenance captures parser and verification context for reproducibility.
+//
+// It says how a document was produced. What shape the document is in is
+// [XFSReport.SchemaVersion], one level up - the two are different facts, and a
+// consumer needs the second before it can trust where to find the first.
 type ReportProvenance struct {
+	// LibraryVersion is the version of libxfs that produced this report. It
+	// moves when the library is released; the schema version moves only when
+	// the document shape changes, so the two are not interchangeable.
+	LibraryVersion       string           `json:"library_version"`
 	VerificationMode     VerificationMode `json:"verification_mode"`
 	Coverage             []string         `json:"coverage"`
 	SuperblockCRCChecked bool             `json:"superblock_crc_checked"`
@@ -135,7 +161,18 @@ type DirectoryArtifactReport struct {
 }
 
 // XFSReport is a combined volume + inode + directory-artifact report.
+//
+// A report is evidence, and evidence has to stay readable by a tool written
+// against a different version of this library years later. SchemaVersion is
+// what makes that possible: a consumer reads it first and then knows whether it
+// understands the rest, instead of discovering a changed shape by
+// misinterpreting it.
 type XFSReport struct {
+	// SchemaVersion is the version of this document's shape, currently
+	// [ReportSchemaVersion]. It describes the document; [ReportProvenance] and
+	// its LibraryVersion describe how the document was produced. A consumer
+	// should check this before reading anything else, provenance included.
+	SchemaVersion      int                       `json:"schema_version"`
 	GeneratedAt        time.Time                 `json:"generated_at"`
 	RootPath           string                    `json:"root_path"`
 	Provenance         ReportProvenance          `json:"provenance"`
@@ -473,9 +510,11 @@ func (v *Volume) ReportWithContext(ctx context.Context, options ReportOptions) (
 	}
 
 	report := &XFSReport{
-		GeneratedAt: time.Now().UTC(),
-		RootPath:    rootPath,
+		SchemaVersion: ReportSchemaVersion,
+		GeneratedAt:   time.Now().UTC(),
+		RootPath:      rootPath,
 		Provenance: ReportProvenance{
+			LibraryVersion:   Version,
 			VerificationMode: mode,
 			Coverage: []string{
 				"geometry_sanity",

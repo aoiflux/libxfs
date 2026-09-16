@@ -110,8 +110,9 @@ type LogRecord struct {
 	// of. It is what decides how many extension headers the record carries.
 	SizeBytes uint32 `json:"size_bytes,omitempty"`
 
-	// StartOffset and EndOffset locate the whole record, header included, in
-	// volume-absolute bytes.
+	// StartOffset and EndOffset locate the whole record, header included. They
+	// include [Options.BaseOffset], so they are volume-absolute on a volume
+	// opened at the default base and image-absolute on one opened with a base.
 	StartOffset uint64 `json:"start_offset"`
 	EndOffset   uint64 `json:"end_offset"`
 
@@ -162,8 +163,8 @@ type LogOptions struct {
 // LogScan is the result of reading the log, with what could not be read.
 type LogScan struct {
 	Records []LogRecord `json:"records"`
-	// StartOffset and EndOffset bound the log region itself in
-	// volume-absolute bytes.
+	// StartOffset and EndOffset bound the log region itself. They include
+	// [Options.BaseOffset], like every other offset this package reports.
 	StartOffset uint64 `json:"start_offset"`
 	EndOffset   uint64 `json:"end_offset"`
 	// Truncated says the scan stopped at MaxRecords rather than at the end of
@@ -225,7 +226,13 @@ func (v *Volume) LogRecordsWithOptions(ctx context.Context, options LogOptions) 
 		return LogScan{}, err
 	}
 
-	scan := LogScan{StartOffset: uint64(start), EndOffset: uint64(end)}
+	// The scan steps in volume-relative bytes, because that is the space the
+	// log region and the volume bound are expressed in. Only what is reported
+	// carries the base offset.
+	scan := LogScan{
+		StartOffset: v.absoluteOffset(uint64(start)),
+		EndOffset:   v.absoluteOffset(uint64(end)),
+	}
 
 	// Every record begins on a basic block boundary, so a scan can step by
 	// basic blocks and resynchronise on the magic after damage. That also finds
@@ -423,7 +430,7 @@ func (v *Volume) readLogRecord(offset, regionEnd int64, options LogOptions,
 		LengthBytes:    lengthBytes,
 		OperationCount: operationCount,
 		PreviousBlock:  prevBlock,
-		StartOffset:    uint64(offset),
+		StartOffset:    v.absoluteOffset(uint64(offset)),
 	}
 
 	// h_fmt, h_fs_uuid and h_size were added with version 2. On a version 1
@@ -446,7 +453,7 @@ func (v *Volume) readLogRecord(offset, regionEnd int64, options LogOptions,
 		})
 		return LogRecord{}, 0, true, false
 	}
-	record.EndOffset = uint64(offset + consumed)
+	record.EndOffset = v.absoluteOffset(uint64(offset + consumed))
 
 	if options.SkipOperations && options.SkipChecksums {
 		return record, consumed, true, true

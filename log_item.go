@@ -63,7 +63,8 @@ type LogBufferItem struct {
 	BlockNumber int64  `json:"block_number"`
 	BlockCount  uint16 `json:"block_count"`
 	Flags       uint16 `json:"flags"`
-	// StartOffset and EndOffset locate the buffer in volume-absolute bytes.
+	// StartOffset and EndOffset locate the buffer. They include
+	// [Options.BaseOffset], like every other offset this package reports.
 	StartOffset uint64 `json:"start_offset"`
 	EndOffset   uint64 `json:"end_offset"`
 	// DirtyMapWords is blf_map_size, the length of the bitmap saying which
@@ -78,7 +79,9 @@ type LogInodeItem struct {
 	// Fields is ilf_fields, a bitmap of which parts of the inode were logged.
 	Fields uint32 `json:"fields"`
 	// BlockNumber and BlockCount locate the inode buffer, in 512-byte units,
-	// and BufferOffset is where in it this inode sits.
+	// and BufferOffset is where in it this inode sits. The byte offsets derived
+	// from them below include [Options.BaseOffset]; BlockNumber itself does
+	// not, because it is a block number and not an offset.
 	BlockNumber   int64  `json:"block_number"`
 	BlockCount    int32  `json:"block_count"`
 	BufferOffset  int32  `json:"buffer_offset"`
@@ -228,9 +231,9 @@ func (v *Volume) parseLogItem(region []byte) LogItem {
 
 	switch itemType {
 	case LogItemBuffer:
-		item.Buffer = parseLogBufferItem(region, order, &item)
+		item.Buffer = v.parseLogBufferItem(region, order, &item)
 	case LogItemInode:
-		item.Inode = parseLogInodeItem(region, order, &item)
+		item.Inode = v.parseLogInodeItem(region, order, &item)
 	case LogItemICreate:
 		item.InodeChunk = parseLogInodeChunkItem(region, order, &item)
 	case LogItemEFI, LogItemEFD:
@@ -252,7 +255,7 @@ func shortItem(item *LogItem, want int, got int) {
 	})
 }
 
-func parseLogBufferItem(region []byte, order binary.ByteOrder, item *LogItem) *LogBufferItem {
+func (v *Volume) parseLogBufferItem(region []byte, order binary.ByteOrder, item *LogItem) *LogBufferItem {
 	if len(region) < xlogBufFormatMinSize {
 		shortItem(item, xlogBufFormatMinSize, len(region))
 		return nil
@@ -268,7 +271,7 @@ func parseLogBufferItem(region []byte, order binary.ByteOrder, item *LogItem) *L
 	// blf_blkno is already an absolute 512-byte address, so there is no
 	// allocation group to unpack here. A negative one cannot address anything.
 	if buffer.BlockNumber >= 0 {
-		buffer.StartOffset = uint64(buffer.BlockNumber) * diskBlockSize
+		buffer.StartOffset = v.absoluteOffset(uint64(buffer.BlockNumber) * diskBlockSize)
 		buffer.EndOffset = buffer.StartOffset + uint64(buffer.BlockCount)*diskBlockSize
 	} else {
 		item.Anomalies = append(item.Anomalies, ReportAnomaly{
@@ -279,7 +282,7 @@ func parseLogBufferItem(region []byte, order binary.ByteOrder, item *LogItem) *L
 	return buffer
 }
 
-func parseLogInodeItem(region []byte, order binary.ByteOrder, item *LogItem) *LogInodeItem {
+func (v *Volume) parseLogInodeItem(region []byte, order binary.ByteOrder, item *LogItem) *LogInodeItem {
 	if len(region) < xlogInodeFormatSize {
 		shortItem(item, xlogInodeFormatSize, len(region))
 		return nil
@@ -296,7 +299,7 @@ func parseLogInodeItem(region []byte, order binary.ByteOrder, item *LogItem) *Lo
 	}
 
 	if inode.BlockNumber >= 0 && inode.BlockCount >= 0 {
-		inode.StartOffset = uint64(inode.BlockNumber) * diskBlockSize
+		inode.StartOffset = v.absoluteOffset(uint64(inode.BlockNumber) * diskBlockSize)
 		inode.EndOffset = inode.StartOffset + uint64(inode.BlockCount)*diskBlockSize
 		if inode.BufferOffset >= 0 {
 			inode.InodeLocation = inode.StartOffset + uint64(inode.BufferOffset)
@@ -374,7 +377,7 @@ func (v *Volume) parseLogExtentFreeItem(region []byte, order binary.ByteOrder, i
 		// Unlike a buffer item's blkno, an extent start here is a filesystem
 		// block number, so the allocation group packed into it has to come out.
 		if offset, err := v.fileSystemBlockOffset(startBlock); err == nil {
-			byteRange.StartOffset = uint64(offset)
+			byteRange.StartOffset = v.absoluteOffset(uint64(offset))
 			byteRange.EndOffset = byteRange.StartOffset + byteRange.LengthBytes
 		} else {
 			item.Anomalies = append(item.Anomalies, ReportAnomaly{

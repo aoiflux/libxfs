@@ -25,6 +25,11 @@ var (
 	// configured cap and the listing is therefore not the whole directory.
 	// It is returned alongside everything that was recovered.
 	ErrDirectoryTruncated = errors.New("directory scan truncated at a configured limit")
+	// ErrNilReader reports that a volume was opened on a nil reader.
+	ErrNilReader = errors.New("reader is nil")
+	// ErrInvalidOption reports that a value in [Options] is not usable. The
+	// wrapped message names the field and what was wrong with it.
+	ErrInvalidOption = errors.New("invalid open option")
 )
 
 type ParseError struct {

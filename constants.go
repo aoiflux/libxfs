@@ -55,6 +55,28 @@ const (
 	FeatureIncompatLargeExtentCounts uint32 = 1 << 5
 )
 
+// Read-only compatible feature bits from the v5 superblock
+// (sb_features_ro_compat).
+//
+// A filesystem carrying one of these can still be read correctly by an
+// implementation that does not understand it; only writing would corrupt it.
+// They are zero on a v4 filesystem, which has no such word. This package never
+// writes, so they are reported rather than enforced - what they are good for is
+// saying which optional structures a given volume actually has.
+const (
+	// FeatureReadOnlyCompatFreeInodeBtree marks the free-inode b-tree (finobt).
+	FeatureReadOnlyCompatFreeInodeBtree uint32 = 1 << 0
+	// FeatureReadOnlyCompatRmapBtree marks the reverse-mapping b-tree (rmapbt),
+	// which maps blocks back to their owners.
+	FeatureReadOnlyCompatRmapBtree uint32 = 1 << 1
+	// FeatureReadOnlyCompatReflink marks shared data extents: two files may
+	// point at the same blocks, so a block is not owned by at most one file.
+	FeatureReadOnlyCompatReflink uint32 = 1 << 2
+	// FeatureReadOnlyCompatInodeBtreeCounts marks inode b-tree block counters
+	// stored in the AG headers.
+	FeatureReadOnlyCompatInodeBtreeCounts uint32 = 1 << 3
+)
+
 // knownFeaturesIncompat is the set of incompatible features this parser
 // understands well enough to read correctly.
 const knownFeaturesIncompat = FeatureIncompatFileType |

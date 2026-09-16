@@ -105,9 +105,13 @@ Current limitations:
 Volume-level:
 
 - `Open(reader io.ReaderAt) (*Volume, error)`
+- `OpenWithOptions(reader io.ReaderAt, options Options) (*Volume, error)`
 - `OpenVolumeFromPath(path string) (*Volume, error)`
+- `OpenVolumeFromPathWithOptions(path string, options Options) (*Volume, error)`
+- `(*Volume).BaseOffset() int64`
 - `(*Volume).Close() error`
 - `(*Volume).Superblock() Superblock`
+- `(*Volume).Capabilities() Capabilities`
 - `(*Volume).GetRootInode() (*Inode, error)`
 
 Inode/path access:
@@ -203,7 +207,7 @@ for _, run := range runs {
 	if run.IsSparse && !run.IsUnwritten {
 		continue // a hole occupies nothing
 	}
-	fmt.Printf("%d..%d\n", run.StartOffset, run.EndOffset)
+	fmt.Printf("%d: %d..%d\n", run.FileOffset, run.StartOffset, run.EndOffset)
 }
 ```
 
@@ -212,6 +216,56 @@ per-file checksum verification, extended-attribute enumeration and fragmentation
 analysis, which makes it usable across millions of inodes. `AttributeRuns` does
 the same for the attribute fork, and `FileSystemBlockOffset` converts a single
 block number.
+
+Each run carries two positions. `StartOffset` and `EndOffset` say where it lives
+on the medium; `FileOffset` says where it sits inside the file. Read `FileOffset`
+rather than accumulating `LengthBytes` across the slice: the two agree for a
+regular file's data fork, which is hole-filled and gap-free, and disagree for a
+directory's data fork and for an attribute fork, which are sorted but not
+gap-free. `LengthBytes` covers whole filesystem blocks, so the last run of a file
+extends past `di_size` into block slack.
+
+### Where the offsets point
+
+Every byte offset the library reports is a position in the reader the volume was
+opened on, shifted by `Options.BaseOffset`. Left at its default of `0`, offsets
+are volume-relative - correct when the reader covers exactly the filesystem.
+
+That is silently wrong when the reader covers a partition of a larger image and
+the offsets will be compared against anything expressed in whole-image terms:
+the two are then off by the partition start, and the comparison produces a
+confident wrong answer rather than an error. Open with a base offset instead:
+
+```go
+volume, err := libxfs.OpenWithOptions(image, libxfs.Options{
+	BaseOffset: partitionStart,
+})
+```
+
+Reading an `io.SectionReader` over the partition with a zero base offset reads
+exactly the same filesystem; the only difference is which coordinate system the
+reported offsets are in. Pick the one matching whatever they will be compared
+against. `FileOffset` is unaffected either way, being a position inside the file
+rather than on the medium.
+
+### What the volume can record
+
+`Capabilities()` reports what this volume's format records, as opposed to what it
+happens to contain - so that a field XFS never stores is not mistaken for one
+this volume merely lacks:
+
+```go
+capabilities := volume.Capabilities()
+if !capabilities.CreationTimes {
+	// This is a v4 filesystem. No file on it has a birth time, so a missing
+	// one is not evidence of anything.
+}
+```
+
+Most of it is volume state rather than a format constant: v4 and v5 differ on
+birth times and metadata checksums, and within v5 the superblock feature words
+decide sparse inodes, reflink, the separate metadata UUID and the rest. Each
+field's doc comment says which it is and where it was read from.
 
 An unwritten extent keeps its offset even though it reads as zeros: it occupies
 real blocks whose previous contents may still be on the medium. A hole has no

@@ -1,9 +1,17 @@
 // Command runs prints where a file's contents actually live on the medium.
 //
-// The offsets are volume-absolute bytes, already resolved through the
-// allocation group XFS packs into every block number — scaling the raw block
-// number by the block size would name a different place entirely on any image
-// with more than one allocation group.
+// The disk offsets are already resolved through the allocation group XFS packs
+// into every block number — scaling the raw block number by the block size
+// would name a different place entirely on any image with more than one
+// allocation group.
+//
+// They are volume-relative here, because the volume is opened at the default
+// base offset. To print offsets into a larger image instead, open it with
+// libxfs.OpenVolumeFromPathWithOptions and set Options.BaseOffset to where the
+// partition begins.
+//
+// Alongside each disk offset is the run's file offset, which is where the run
+// sits inside the file rather than on the medium.
 package main
 
 import (
@@ -71,21 +79,21 @@ func printRuns(label string, runs []libxfs.ByteRange) {
 		switch {
 		case run.IsSparse && !run.IsUnwritten:
 			// A hole occupies nothing and has no location to report.
-			fmt.Printf("  hole       logical=%-10d blocks=%-8d\n",
-				run.LogicalBlockNumber, run.NumberOfBlocks)
+			fmt.Printf("  hole       file=%-10d blocks=%-8d\n",
+				run.FileOffset, run.NumberOfBlocks)
 		case run.IsUnwritten:
 			// Allocated but never written: it reads as zeros, and the blocks it
 			// names may still hold whatever was there before.
 			allocated += run.LengthBytes
-			fmt.Printf("  unwritten  %d..%d (%d bytes) logical=%d\n",
-				run.StartOffset, run.EndOffset, run.LengthBytes, run.LogicalBlockNumber)
+			fmt.Printf("  unwritten  %d..%d (%d bytes) file=%d\n",
+				run.StartOffset, run.EndOffset, run.LengthBytes, run.FileOffset)
 		case run.EndOffset == 0:
 			fmt.Printf("  UNRESOLVED block=%d blocks=%d — outside this volume\n",
 				run.PhysicalBlockNumber, run.NumberOfBlocks)
 		default:
 			allocated += run.LengthBytes
-			fmt.Printf("  written    %d..%d (%d bytes) logical=%d\n",
-				run.StartOffset, run.EndOffset, run.LengthBytes, run.LogicalBlockNumber)
+			fmt.Printf("  written    %d..%d (%d bytes) file=%d\n",
+				run.StartOffset, run.EndOffset, run.LengthBytes, run.FileOffset)
 		}
 	}
 	fmt.Printf("  allocated on disk: %d bytes\n", allocated)

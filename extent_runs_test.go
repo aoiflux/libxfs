@@ -18,6 +18,15 @@ import (
 // Offsets are taken from xfs_dsb, not from the parser's constants.
 func newGeometryImage(t *testing.T, agBlocks uint32, agBlockLog uint8, agCount uint32) *Volume {
 	t.Helper()
+	return newGeometryImageWithOptions(t, agBlocks, agBlockLog, agCount, Options{})
+}
+
+// newGeometryImageWithOptions is newGeometryImage with open-time options, so a
+// test can reach the same synthetic geometry through a base offset.
+func newGeometryImageWithOptions(t *testing.T, agBlocks uint32, agBlockLog uint8,
+	agCount uint32, options Options) *Volume {
+
+	t.Helper()
 
 	const blockSize = 4096
 	const sectorSize = 512
@@ -62,7 +71,19 @@ func newGeometryImage(t *testing.T, agBlocks uint32, agBlockLog uint8, agCount u
 		}
 	}
 
-	volume, err := Open(&mockReaderAt{data: data})
+	// A base offset means the volume does not start at byte zero of the
+	// reader, so the image is prefixed rather than relocated: the filesystem
+	// itself is byte for byte the same.
+	if options.BaseOffset > 0 {
+		prefixed := make([]byte, options.BaseOffset+int64(len(data)))
+		for i := range prefixed {
+			prefixed[i] = 0xa5
+		}
+		copy(prefixed[options.BaseOffset:], data)
+		data = prefixed
+	}
+
+	volume, err := OpenWithOptions(&mockReaderAt{data: data}, options)
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
 	}

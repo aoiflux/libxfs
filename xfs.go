@@ -4,7 +4,10 @@
 // # Entry points
 //
 // Open a volume from any io.ReaderAt — a file, a device handle, or a section
-// of a larger image — with [Open], or from a path with [OpenVolumeFromPath]:
+// of a larger image — with [Open], or from a path with [OpenVolumeFromPath].
+// Use [OpenWithOptions] or [OpenVolumeFromPathWithOptions] when the filesystem
+// does not begin at byte 0 of what you are reading; see "Where the offsets
+// point" below.
 //
 //	volume, err := libxfs.OpenVolumeFromPath("disk.img")
 //	if err != nil {
@@ -25,7 +28,9 @@
 //   - Geometry and features: [Volume.Superblock], and the feature predicates on
 //     [Superblock] such as [Superblock.HasBigTimestamps]. [Superblock.UUID] is
 //     the volume's identity, which is what confirms that two captures describe
-//     the same filesystem.
+//     the same filesystem. [Volume.Capabilities] answers the prior question of
+//     what this volume's format records at all, so that a field XFS never
+//     stores is not mistaken for one this volume happens to lack.
 //   - Metadata: [Volume.OpenInode], [Volume.OpenInodeByPath] and the timestamp
 //     accessors on [Inode]. [Inode.Generation] is di_gen, which says whether an
 //     inode number still names the file it named before.
@@ -103,8 +108,42 @@
 //		if run.IsSparse && !run.IsUnwritten {
 //			continue // a hole occupies nothing
 //		}
-//		fmt.Println(run.StartOffset, run.EndOffset)
+//		fmt.Println(run.FileOffset, run.StartOffset, run.EndOffset)
 //	}
+//
+// Each run carries both positions: FileOffset is where it sits inside the file
+// and StartOffset is where it sits on the medium. Read FileOffset rather than
+// accumulating LengthBytes - the two agree for a regular file's data fork and
+// disagree for a directory's and for an attribute fork, neither of which is
+// gap-free. See [ByteRange] for the full semantics.
+//
+// # Where the offsets point
+//
+// Every byte offset this package reports - the ranges from [Volume.DataRuns],
+// the fragments in a report, the log's records and the items naming changed
+// buffers and inodes - is a position in the reader the volume was opened on,
+// shifted by [Options.BaseOffset].
+//
+// Left at its default of 0, that means offsets are volume-relative, which is
+// correct when the reader covers exactly the filesystem. It is silently wrong
+// when the reader covers a partition of a larger image and the offsets will be
+// compared against anything expressed in whole-image terms: the two are then
+// off by the partition start, and the comparison yields a confident wrong
+// answer rather than an error. Open with a base offset in that case:
+//
+//	volume, err := libxfs.OpenWithOptions(image, libxfs.Options{
+//		BaseOffset: partitionStart,
+//	})
+//
+// Reading an [io.SectionReader] over the partition with a zero base offset
+// reads exactly the same filesystem; the difference is only which coordinate
+// system the reported offsets are in. Pick the one matching whatever they will
+// be compared against.
+//
+// [ByteRange.FileOffset] is the exception that proves the rule: it is a
+// position inside the file, not on the medium, so it never carries the base.
+// The same goes for [DirectoryRecord.LogicalOffset], which is a position within
+// a directory's data stream.
 //
 // # The log
 //
@@ -167,59 +206,35 @@
 // Writing is out of scope; this package never modifies its input.
 package libxfs
 
-import (
-	"fmt"
-	"io"
-	"os"
-)
+import "io"
 
 // Open parses an XFS volume from a random-access reader.
 //
 // The reader is not closed by [Volume.Close]; the caller retains ownership.
-// Use [OpenVolumeFromPath] when the volume should own its file handle. To read
-// a filesystem embedded in a larger image, pass an [io.SectionReader] covering
-// the partition.
+// Use [OpenVolumeFromPath] when the volume should own its file handle.
+//
+// Offset 0 in the reader is taken to be the volume's first byte, so to read a
+// filesystem embedded in a larger image either pass an [io.SectionReader]
+// covering the partition, or use [OpenWithOptions] with [Options.BaseOffset]
+// set to where the partition begins. The two read the same filesystem and
+// differ only in the coordinate system the reported offsets are in; see
+// [Options] for which to pick.
 //
 // The returned Volume is safe for concurrent use.
 func Open(reader io.ReaderAt) (*Volume, error) {
-	if reader == nil {
-		return nil, wrapVolumeError("open", fmt.Errorf("reader is nil"))
-	}
-
-	v := &Volume{
-		reader:     reader,
-		inodeCache: make(map[uint64]*Inode),
-	}
-
-	if err := v.parseAllocationGroups(); err != nil {
-		return nil, wrapVolumeError("open", err)
-	}
-	return v, nil
+	return OpenWithOptions(reader, Options{})
 }
 
 // OpenVolumeFromPath opens an XFS volume from a filesystem path.
 //
 // This is a convenience wrapper around os.Open and [Open]. The returned volume
-// owns the underlying file handle, and [Volume.Close] will close it.
+// owns the underlying file handle, and [Volume.Close] will close it. Use
+// [OpenVolumeFromPathWithOptions] for an image whose filesystem does not start
+// at byte 0.
 //
 // Raw device access generally requires elevated privileges: run as
 // Administrator on Windows and use a path such as \\.\PhysicalDrive0, or read
 // a block device such as /dev/sda1 on Linux.
 func OpenVolumeFromPath(path string) (*Volume, error) {
-	if path == "" {
-		return nil, wrapParseError(0, "path", ErrInvalidPath)
-	}
-
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, wrapIOError("open", 0, 0, err)
-	}
-
-	volume, err := Open(file)
-	if err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	volume.sourceCloser = file
-	return volume, nil
+	return OpenVolumeFromPathWithOptions(path, Options{})
 }

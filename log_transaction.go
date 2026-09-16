@@ -442,8 +442,11 @@ func mergeByteRanges(ranges []ByteRange) []ByteRange {
 	merged = append(merged, current)
 
 	// The merged ranges are spans of the volume, not extents of a fork, so the
-	// block-number fields would name nothing. Only the offsets are meaningful.
+	// block-number fields and the file-relative offset would all name nothing:
+	// there is no fork to be logical within and no file to be offset inside.
+	// Only the volume offsets are meaningful.
 	for i := range merged {
+		merged[i].FileOffset = 0
 		merged[i].LogicalBlockNumber = 0
 		merged[i].PhysicalBlockNumber = 0
 		merged[i].NumberOfBlocks = uint32(merged[i].LengthBytes / diskBlockSize)

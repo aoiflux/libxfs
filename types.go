@@ -130,6 +130,33 @@ func (s Superblock) HasFeatureIncompat(feature uint32) bool {
 	return s.FeaturesIncompat&feature != 0
 }
 
+// HasFeatureReadOnlyCompat reports whether a read-only compatible feature bit
+// is set. It is always false on a v4 filesystem, which has no such word.
+func (s Superblock) HasFeatureReadOnlyCompat(feature uint32) bool {
+	return s.FeaturesReadOnlyCompat&feature != 0
+}
+
+// HasReflink reports whether this filesystem may share data extents between
+// files.
+//
+// It matters to anything that maps a block back to the file that owns it: with
+// reflink enabled a block can belong to more than one file at once, so "the
+// file at this offset" is not necessarily a single answer.
+func (s Superblock) HasReflink() bool {
+	return s.HasFeatureReadOnlyCompat(FeatureReadOnlyCompatReflink)
+}
+
+// HasFreeInodeBtree reports whether the filesystem keeps a free-inode b-tree.
+func (s Superblock) HasFreeInodeBtree() bool {
+	return s.HasFeatureReadOnlyCompat(FeatureReadOnlyCompatFreeInodeBtree)
+}
+
+// HasReverseMapping reports whether the filesystem keeps a reverse-mapping
+// b-tree, the structure that maps a block back to its owner.
+func (s Superblock) HasReverseMapping() bool {
+	return s.HasFeatureReadOnlyCompat(FeatureReadOnlyCompatRmapBtree)
+}
+
 // HasBigTimestamps reports whether inode timestamps use the 64-bit "bigtime"
 // encoding rather than the legacy 32-bit seconds/nanoseconds pair.
 func (s Superblock) HasBigTimestamps() bool {
@@ -470,6 +497,11 @@ type DirectoryRecord struct {
 	BlockIndex uint64
 	// LogicalOffset is the absolute byte offset of the record within the
 	// directory data stream. Offset is only meaningful within its block.
+	//
+	// Neither is a position on the medium, so neither carries
+	// [Options.BaseOffset]. To locate a record on disk, take the directory
+	// inode's runs from [Volume.DataRuns] and find the one whose
+	// [ByteRange.FileOffset] covers LogicalOffset.
 	LogicalOffset uint64
 	// ConfidenceReasons lists the evidence codes behind Confidence.
 	ConfidenceReasons []string
