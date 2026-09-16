@@ -13,46 +13,42 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
-// TestFileOffsetMatchesLogicalBlock checks the definition across every
-// committed fixture: FileOffset is the logical block number scaled by the
-// filesystem block size, on every fork of every allocated inode.
-func TestFileOffsetMatchesLogicalBlock(t *testing.T) {
-	forEachFixtureVolume(t, func(t *testing.T, caseName string, v *Volume) {
-		ctx := context.Background()
-		blockSize := uint64(v.Superblock().BlockSize)
-		if blockSize == 0 {
-			t.Fatal("the fixture reports a zero block size")
-		}
+// checkFileOffsetMatchesLogicalBlock checks the definition: FileOffset is the
+// logical block number scaled by the filesystem block size, on every fork of
+// every allocated inode.
+func checkFileOffsetMatchesLogicalBlock(t *testing.T, caseName string, v *Volume) {
+	ctx := context.Background()
+	blockSize := uint64(v.Superblock().BlockSize)
+	if blockSize == 0 {
+		t.Fatal("the fixture reports a zero block size")
+	}
 
-		checked := 0
-		for _, inodeNumber := range enumerateFixtureInodes(t, v) {
-			for _, fork := range forkWalkers(ctx, inodeNumber) {
-				runs, err := fork.runs(v)
-				if err != nil {
-					continue
+	checked := 0
+	for _, inodeNumber := range enumerateFixtureInodes(t, v) {
+		for _, fork := range forkWalkers(ctx, inodeNumber) {
+			runs, err := fork.runs(v)
+			if err != nil {
+				continue
+			}
+			for i, run := range runs {
+				want := run.LogicalBlockNumber * blockSize
+				if run.FileOffset != want {
+					t.Fatalf("inode %d %s fork run %d: FileOffset = %d, want "+
+						"LogicalBlockNumber(%d) * blockSize(%d) = %d",
+						inodeNumber, fork.name, i, run.FileOffset,
+						run.LogicalBlockNumber, blockSize, want)
 				}
-				for i, run := range runs {
-					want := run.LogicalBlockNumber * blockSize
-					if run.FileOffset != want {
-						t.Fatalf("inode %d %s fork run %d: FileOffset = %d, want "+
-							"LogicalBlockNumber(%d) * blockSize(%d) = %d",
-							inodeNumber, fork.name, i, run.FileOffset,
-							run.LogicalBlockNumber, blockSize, want)
-					}
-					checked++
-				}
+				checked++
 			}
 		}
-		if checked == 0 {
-			t.Skipf("fixture %s exercises no byte ranges", caseName)
-		}
-		t.Logf("checked %d ranges", checked)
-	})
+	}
+	if checked == 0 {
+		t.Skipf("fixture %s exercises no byte ranges", caseName)
+	}
+	t.Logf("checked %d ranges", checked)
 }
 
 // fragmentedFileFixture is the committed corpus case that actually holds a
@@ -123,81 +119,71 @@ func TestFileOffsetIsGapFreeForRegularFiles(t *testing.T) {
 	t.Logf("checked %d files with holes and %d fragmented files", holed, fragmented)
 }
 
-// TestFileOffsetIsGapFreeEverywhere applies the same per-file invariant across
-// every committed fixture. It has no aggregate guard: the invariant is a
-// property of each file, so a fixture holding no interesting file simply
-// contributes nothing.
-func TestFileOffsetIsGapFreeEverywhere(t *testing.T) {
-	forEachFixtureVolume(t, func(t *testing.T, caseName string, v *Volume) {
-		ctx := context.Background()
+// checkFileOffsetIsGapFreeEverywhere applies the same per-file invariant as
+// TestFileOffsetIsGapFreeForRegularFiles across every committed fixture. It has
+// no aggregate guard: the invariant is a property of each file, so a fixture
+// holding no interesting file simply contributes nothing.
+func checkFileOffsetIsGapFreeEverywhere(t *testing.T, caseName string, v *Volume) {
+	ctx := context.Background()
 
-		for _, inodeNumber := range enumerateFixtureInodes(t, v) {
-			inode, err := v.OpenInode(inodeNumber)
-			if err != nil || inode.IsDirectory() {
-				continue
-			}
-			runs, err := v.DataRuns(ctx, inodeNumber)
-			if err != nil {
-				continue
-			}
-
-			running := uint64(0)
-			for i, run := range runs {
-				if run.FileOffset != running {
-					t.Fatalf("%s inode %d run %d: FileOffset = %d, but the preceding "+
-						"runs cover %d bytes", caseName, inodeNumber, i,
-						run.FileOffset, running)
-				}
-				running += run.LengthBytes
-			}
+	for _, inodeNumber := range enumerateFixtureInodes(t, v) {
+		inode, err := v.OpenInode(inodeNumber)
+		if err != nil || inode.IsDirectory() {
+			continue
 		}
-	})
+		runs, err := v.DataRuns(ctx, inodeNumber)
+		if err != nil {
+			continue
+		}
+
+		running := uint64(0)
+		for i, run := range runs {
+			if run.FileOffset != running {
+				t.Fatalf("%s inode %d run %d: FileOffset = %d, but the preceding "+
+					"runs cover %d bytes", caseName, inodeNumber, i,
+					run.FileOffset, running)
+			}
+			running += run.LengthBytes
+		}
+	}
 }
 
-// TestFileOffsetIsAuthoritativeWhereTheSumIsNot is the other half of the claim.
+// checkFileOffsetIsAuthoritativeWhereTheSumIsNot is the other half of the claim.
 //
 // A directory's data fork and an attribute fork are sorted but not gap-free, so
-// the running sum a caller would otherwise compute is wrong for both. This
-// asserts that FileOffset disagrees with that sum on at least one real fixture
-// directory, which is what makes the field worth having rather than merely
-// convenient.
-func TestFileOffsetIsAuthoritativeWhereTheSumIsNot(t *testing.T) {
+// the running sum a caller would otherwise compute is wrong for both. It returns
+// how many directory runs FileOffset disagreed with that sum on, which is what
+// makes the field worth having rather than merely convenient; no single fixture
+// promises one, so TestCorpusWideInvariants judges the total.
+func checkFileOffsetIsAuthoritativeWhereTheSumIsNot(t *testing.T, caseName string, v *Volume) int {
+	ctx := context.Background()
+	blockSize := uint64(v.Superblock().BlockSize)
 	disagreements := 0
 
-	forEachFixtureVolume(t, func(t *testing.T, caseName string, v *Volume) {
-		ctx := context.Background()
-		blockSize := uint64(v.Superblock().BlockSize)
-
-		for _, inodeNumber := range enumerateFixtureInodes(t, v) {
-			inode, err := v.OpenInode(inodeNumber)
-			if err != nil || !inode.IsDirectory() {
-				continue
-			}
-			runs, err := v.DataRuns(ctx, inodeNumber)
-			if err != nil || len(runs) < 2 {
-				continue
-			}
-
-			running := uint64(0)
-			for _, run := range runs {
-				// Whatever the gaps, the definition must still hold exactly.
-				if run.FileOffset != run.LogicalBlockNumber*blockSize {
-					t.Fatalf("%s inode %d: FileOffset is not the scaled logical block",
-						caseName, inodeNumber)
-				}
-				if run.FileOffset != running {
-					disagreements++
-				}
-				running += run.LengthBytes
-			}
+	for _, inodeNumber := range enumerateFixtureInodes(t, v) {
+		inode, err := v.OpenInode(inodeNumber)
+		if err != nil || !inode.IsDirectory() {
+			continue
 		}
-	})
+		runs, err := v.DataRuns(ctx, inodeNumber)
+		if err != nil || len(runs) < 2 {
+			continue
+		}
 
-	if disagreements == 0 {
-		t.Skip("no committed fixture holds a multi-block directory with gaps")
+		running := uint64(0)
+		for _, run := range runs {
+			// Whatever the gaps, the definition must still hold exactly.
+			if run.FileOffset != run.LogicalBlockNumber*blockSize {
+				t.Fatalf("%s inode %d: FileOffset is not the scaled logical block",
+					caseName, inodeNumber)
+			}
+			if run.FileOffset != running {
+				disagreements++
+			}
+			running += run.LengthBytes
+		}
 	}
-	t.Logf("FileOffset disagreed with a running sum on %d directory runs, which is "+
-		"the derivation it replaces", disagreements)
+	return disagreements
 }
 
 // TestFileOffsetReproducesFileContent is the content half of the acceptance.
@@ -254,42 +240,36 @@ func TestFileOffsetReproducesFileContent(t *testing.T) {
 	}
 }
 
-// TestDataRunsAgreeWithReportFragments guards the InodeFragment = ByteRange
+// checkDataRunsAgreeWithReportFragments guards the InodeFragment = ByteRange
 // alias: the two paths must still produce identical values, FileOffset
-// included.
-func TestDataRunsAgreeWithReportFragments(t *testing.T) {
+// included. It returns how many ranges it compared, because a run that compared
+// none proves nothing; TestCorpusWideInvariants judges the total.
+func checkDataRunsAgreeWithReportFragments(t *testing.T, caseName string, v *Volume) int {
+	ctx := context.Background()
 	compared := 0
 
-	forEachFixtureVolume(t, func(t *testing.T, caseName string, v *Volume) {
-		ctx := context.Background()
-
-		for _, inodeNumber := range enumerateFixtureInodes(t, v) {
-			report, err := v.InodeForensicReport(inodeNumber)
-			if err != nil {
-				continue
-			}
-			runs, err := v.DataRuns(ctx, inodeNumber)
-			if err != nil {
-				continue
-			}
-			if len(runs) != len(report.Fragments) {
-				t.Fatalf("%s inode %d: %d runs but %d fragments",
-					caseName, inodeNumber, len(runs), len(report.Fragments))
-			}
-			for i := range runs {
-				if runs[i] != report.Fragments[i] {
-					t.Fatalf("%s inode %d fragment %d: the two paths disagree:\n%+v\n%+v",
-						caseName, inodeNumber, i, runs[i], report.Fragments[i])
-				}
-				compared++
-			}
+	for _, inodeNumber := range enumerateFixtureInodes(t, v) {
+		report, err := v.InodeForensicReport(inodeNumber)
+		if err != nil {
+			continue
 		}
-	})
-
-	if compared == 0 {
-		t.Skip("no committed fixture images")
+		runs, err := v.DataRuns(ctx, inodeNumber)
+		if err != nil {
+			continue
+		}
+		if len(runs) != len(report.Fragments) {
+			t.Fatalf("%s inode %d: %d runs but %d fragments",
+				caseName, inodeNumber, len(runs), len(report.Fragments))
+		}
+		for i := range runs {
+			if runs[i] != report.Fragments[i] {
+				t.Fatalf("%s inode %d fragment %d: the two paths disagree:\n%+v\n%+v",
+					caseName, inodeNumber, i, runs[i], report.Fragments[i])
+			}
+			compared++
+		}
 	}
-	t.Logf("compared %d ranges across both paths", compared)
+	return compared
 }
 
 // newFragmentedFileImage builds a synthetic volume holding one regular file
@@ -416,41 +396,5 @@ func forkWalkers(ctx context.Context, inodeNumber uint64) []struct {
 	}{
 		{"data", func(v *Volume) ([]ByteRange, error) { return v.DataRuns(ctx, inodeNumber) }},
 		{"attribute", func(v *Volume) ([]ByteRange, error) { return v.AttributeRuns(ctx, inodeNumber) }},
-	}
-}
-
-// forEachFixtureVolume runs fn against every committed corpus image.
-func forEachFixtureVolume(t *testing.T, fn func(t *testing.T, caseName string, v *Volume)) {
-	t.Helper()
-
-	entries, err := os.ReadDir(fixtureCorpusDir)
-	if err != nil {
-		t.Skipf("no fixture corpus: %v", err)
-	}
-
-	found := 0
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		path := filepath.Join(fixtureCorpusDir, entry.Name(), "image.img.gz")
-		if _, err := os.Stat(path); err != nil {
-			continue
-		}
-		found++
-
-		caseName := entry.Name()
-		t.Run(caseName, func(t *testing.T) {
-			image := decompressFixtureImage(t, path)
-			volume, err := Open(bytes.NewReader(image))
-			if err != nil {
-				t.Fatalf("opening %s: %v", caseName, err)
-			}
-			defer volume.Close()
-			fn(t, caseName, volume)
-		})
-	}
-	if found == 0 {
-		t.Skip("no committed fixture images")
 	}
 }

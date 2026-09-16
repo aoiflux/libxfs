@@ -178,44 +178,42 @@ func TestCapabilitiesDifferOnASingleFeatureBit(t *testing.T) {
 	}
 }
 
-// TestCapabilitiesMatchSuperblockFeatureWords checks, across every committed
+// checkCapabilitiesMatchSuperblockFeatureWords checks, across every committed
 // fixture, that each volume-state field agrees with the superblock predicate it
 // claims to come from. It is what stops a field drifting away from its own
 // documentation.
-func TestCapabilitiesMatchSuperblockFeatureWords(t *testing.T) {
-	forEachFixtureVolume(t, func(t *testing.T, caseName string, v *Volume) {
-		capabilities := v.Capabilities()
-		superblock := v.Superblock()
+func checkCapabilitiesMatchSuperblockFeatureWords(t *testing.T, caseName string, v *Volume) {
+	capabilities := v.Capabilities()
+	superblock := v.Superblock()
 
-		checks := []struct {
-			name       string
-			got, want  bool
-			sourceNote string
-		}{
-			{"CreationTimes", capabilities.CreationTimes, superblock.FormatVersion == 5, "v5 only"},
-			{"MetadataChecksums", capabilities.MetadataChecksums, superblock.FormatVersion == 5, "v5 only"},
-			{"Journaled", capabilities.Journaled, superblock.HasInternalLog(), "sb_logstart"},
-			{"BigTimestamps", capabilities.BigTimestamps, superblock.HasBigTimestamps(), "sb_features_incompat"},
-			{"LargeExtentCounts", capabilities.LargeExtentCounts, superblock.HasLargeExtentCounts(), "sb_features_incompat"},
-			{"SparseInodes", capabilities.SparseInodes, superblock.HasSparseInodes(), "sb_features_incompat"},
-			{"SeparateMetadataUUID", capabilities.SeparateMetadataUUID, superblock.HasMetaUUID(), "sb_features_incompat"},
-			{"Reflink", capabilities.Reflink, superblock.HasReflink(), "sb_features_ro_compat"},
-			{"FreeInodeBtree", capabilities.FreeInodeBtree, superblock.HasFreeInodeBtree(), "sb_features_ro_compat"},
-			{"ReverseMapping", capabilities.ReverseMapping, superblock.HasReverseMapping(), "sb_features_ro_compat"},
-			{"NeedsRepair", capabilities.NeedsRepair, superblock.NeedsRepair(), "sb_features_incompat"},
+	checks := []struct {
+		name       string
+		got, want  bool
+		sourceNote string
+	}{
+		{"CreationTimes", capabilities.CreationTimes, superblock.FormatVersion == 5, "v5 only"},
+		{"MetadataChecksums", capabilities.MetadataChecksums, superblock.FormatVersion == 5, "v5 only"},
+		{"Journaled", capabilities.Journaled, superblock.HasInternalLog(), "sb_logstart"},
+		{"BigTimestamps", capabilities.BigTimestamps, superblock.HasBigTimestamps(), "sb_features_incompat"},
+		{"LargeExtentCounts", capabilities.LargeExtentCounts, superblock.HasLargeExtentCounts(), "sb_features_incompat"},
+		{"SparseInodes", capabilities.SparseInodes, superblock.HasSparseInodes(), "sb_features_incompat"},
+		{"SeparateMetadataUUID", capabilities.SeparateMetadataUUID, superblock.HasMetaUUID(), "sb_features_incompat"},
+		{"Reflink", capabilities.Reflink, superblock.HasReflink(), "sb_features_ro_compat"},
+		{"FreeInodeBtree", capabilities.FreeInodeBtree, superblock.HasFreeInodeBtree(), "sb_features_ro_compat"},
+		{"ReverseMapping", capabilities.ReverseMapping, superblock.HasReverseMapping(), "sb_features_ro_compat"},
+		{"NeedsRepair", capabilities.NeedsRepair, superblock.NeedsRepair(), "sb_features_incompat"},
+	}
+	for _, check := range checks {
+		if check.got != check.want {
+			t.Errorf("%s: %s = %v, but %s says %v",
+				caseName, check.name, check.got, check.sourceNote, check.want)
 		}
-		for _, check := range checks {
-			if check.got != check.want {
-				t.Errorf("%s: %s = %v, but %s says %v",
-					caseName, check.name, check.got, check.sourceNote, check.want)
-			}
-		}
+	}
 
-		if capabilities.FormatVersion != superblock.FormatVersion {
-			t.Errorf("%s: reported format version %d, superblock says %d",
-				caseName, capabilities.FormatVersion, superblock.FormatVersion)
-		}
-	})
+	if capabilities.FormatVersion != superblock.FormatVersion {
+		t.Errorf("%s: reported format version %d, superblock says %d",
+			caseName, capabilities.FormatVersion, superblock.FormatVersion)
+	}
 }
 
 // TestCapabilitiesAreSnakeCaseJSON keeps the family's tag convention.
