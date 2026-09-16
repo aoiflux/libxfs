@@ -23,7 +23,7 @@
 //		fmt.Println(entry.Name, entry.InodeNumber, libxfs.DirEntryFileTypeName(entry.FileType))
 //	}
 //
-// From a volume, the API divides into seven groups:
+// From a volume, the API divides into eight groups:
 //
 //   - Geometry and features: [Volume.Superblock], and the feature predicates on
 //     [Superblock] such as [Superblock.HasBigTimestamps]. [Superblock.UUID] is
@@ -48,6 +48,9 @@
 //     [Volume.InodeCompletenessReport], described below.
 //   - The log: [Volume.LogRecords], [Volume.LogTransactions] and
 //     [Volume.ChangedByteRanges], described below.
+//   - Reports: [Volume.InodeForensicReport] and
+//     [Volume.DirectoryArtifactReport] for one object, [Volume.Report] for the
+//     whole volume as a single versioned JSON document, described below.
 //
 // # Completeness, and the inodes a walk cannot reach
 //
@@ -166,6 +169,22 @@
 //
 // Nothing here replays the log. An unreadable image stays unreadable; this
 // reports what the log says, and never applies it.
+//
+// # Reports
+//
+// [Volume.Report] produces a single JSON document describing a volume. Such a
+// document outlives the program that wrote it and is read back by tools built
+// separately, so it states what it is before it states anything else:
+// [XFSReport.SchemaVersion] carries [ReportSchemaVersion], and
+// [ReportProvenance.LibraryVersion] carries [Version].
+//
+// The schema version describes the document; the provenance describes how the
+// document was produced. A consumer needs the first before it can trust where
+// to find the second, which is why the version sits at the report root rather
+// than inside provenance. It moves when a field is removed, renamed or changes
+// meaning, and not when one is added - so a consumer that ignores unknown keys
+// keeps working across additive releases. The library version moves
+// independently of it.
 //
 // # Reading damaged images
 //

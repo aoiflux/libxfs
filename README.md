@@ -91,6 +91,11 @@ Implemented:
 - Fragmentation analysis APIs
 - Directory forensics APIs (active entries, deleted slots, carved deleted
   candidates)
+- Configurable base offset, for a reader that covers more than the filesystem
+- Capability introspection read from this volume's own superblock, so v4 and v5
+  images never report the same answers
+- Versioned JSON reports carrying a schema version and producing-library
+  provenance
 
 Current limitations:
 
@@ -490,6 +495,39 @@ sb.NeedsRepair()          // filesystem was left needing repair; treat metadata 
 Timestamps matter most here. A bigtime timestamp decoded as the legacy format
 yields a date roughly 27 years early, which is plausible enough to pass
 unnoticed, so `Inode.HasBigTimestamps` records which encoding was used.
+
+## Reports
+
+`Report()` produces a single JSON document describing a volume. Because such a
+document outlives the program that wrote it and is read back by tools built
+separately, it says what it is before it says anything else:
+
+```go
+report, err := volume.Report()
+if err != nil {
+	return err
+}
+fmt.Println(report.SchemaVersion)                // 1
+fmt.Println(report.Provenance.LibraryVersion)    // the libxfs release that wrote it
+fmt.Println(report.GeneratedAt)                  // when
+```
+
+`schema_version` describes the *document*; `provenance` describes how the
+document was produced. A consumer needs the first before it can trust where to
+find the second, which is why the version sits at the report root rather than
+inside provenance. Check it before interpreting any nested shape.
+
+It is incremented when a field is removed, renamed, or changes meaning - anything
+that could make a consumer written against an earlier version read a document
+wrongly. Adding a field does not increment it, so a consumer that ignores unknown
+keys is unaffected by one. `ReportSchemaVersion` is the value this build writes;
+`Version` is the library release, and the two move independently.
+
+Keys are `snake_case` throughout, with two documented exceptions: each file's
+`fragmentation` object and each directory artifact's `records` array encode in Go
+field names, because those two structs have never carried tags. Correcting them
+would change the shape of every report libxfs has produced, so it is held for a
+release that says so and moves `ReportSchemaVersion` with it.
 
 ## Error Handling
 

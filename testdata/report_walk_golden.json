@@ -488,7 +488,7 @@
       "v3_inode_crc32c"
     ],
     "inode_crc_checked": true,
-    "library_version": "v0.5.0",
+    "library_version": "v0.4.1",
     "superblock_crc_checked": true,
     "verification_mode": "best_effort"
   },

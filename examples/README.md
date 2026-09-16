@@ -92,6 +92,10 @@ Builds a combined report with volume metadata, per-inode details, and directory
 artifact records. The example prints a short human-readable summary to stderr
 and emits pretty JSON to stdout.
 
+The document opens with `schema_version`, which says which shape the rest is in,
+and carries the producing library release under `provenance.library_version`.
+Read the schema version before interpreting anything nested.
+
 ```bash
 cd examples/report
 go run . ../../disk.img
@@ -115,9 +119,15 @@ go run . ../../disk.img 128 1000
 
 ### 10. runs - Where a File Lives on the Medium
 
-Prints the volume-absolute byte ranges a file occupies, with holes, unwritten
-extents and written data distinguished. The offsets already account for the
-allocation group XFS packs into every block number.
+Prints the byte ranges a file occupies, with holes, unwritten extents and
+written data distinguished. The offsets already account for the allocation group
+XFS packs into every block number.
+
+Each run is printed with both of its positions: where it sits on the medium and
+`FileOffset`, where it sits inside the file. When the image holds a partition
+table rather than a bare filesystem, open with `OpenVolumeFromPathWithOptions`
+and set `Options.BaseOffset` to the partition start, so the reported medium
+offsets are image-absolute.
 
 ```bash
 cd examples/runs

@@ -26,7 +26,7 @@ const ReportSchemaVersion = 1
 // build metadata, because debug.ReadBuildInfo reports "(devel)" for the main
 // module - which is what libxfs is whenever its own tests or examples produce a
 // report, exactly the documents that most need to say where they came from.
-const Version = "v0.5.0"
+const Version = "v0.4.1"
 
 // VerificationMode defines how report generation handles verification failures.
 type VerificationMode string
