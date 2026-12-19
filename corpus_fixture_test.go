@@ -387,6 +387,9 @@ func runCommittedFixture(t *testing.T, caseDir string) {
 	t.Run("StrictWalkAccountsForEveryPath", func(t *testing.T) {
 		checkFixtureWalkAccountsForEveryPath(t, volume, manifest)
 	})
+	t.Run("KernelChecksumsVerify", func(t *testing.T) {
+		checkFixtureChecksums(t, volume, walked)
+	})
 
 	if len(manifest.DeletedNames) > 0 {
 		checkFixtureDeletedEntries(t, volume, manifest)
@@ -396,6 +399,52 @@ func runCommittedFixture(t *testing.T, caseDir string) {
 
 	t.Logf("%d paths across %d directories verified against %s",
 		manifest.TotalPaths, manifest.TotalDirectories, manifest.Generator)
+}
+
+// checkFixtureChecksums holds the report's checksum verification against
+// checksums that mkfs.xfs and the kernel computed. An in-memory fixture carries
+// checksums written from the same reading of the format as the check itself,
+// so only an image XFS made can show that reading is right. Reading them in the
+// wrong byte order is how every inode of a healthy volume came to be reported
+// corrupt (XFS-7).
+func checkFixtureChecksums(t *testing.T, volume *Volume, walked map[string]oracleRecord) {
+	t.Helper()
+	if volume.sb.FormatVersion != 5 {
+		t.Skip("a v4 volume carries no metadata checksums")
+	}
+
+	if checked, valid, err := volume.verifySuperblockCRC(); err != nil || !checked || !valid {
+		t.Errorf("superblock checksum: checked %v, valid %v, error %v", checked, valid, err)
+	}
+
+	paths := make([]string, 0, len(walked))
+	for path := range walked {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+
+	verified := map[uint64]bool{}
+	var failures []string
+	for _, path := range paths {
+		number := walked[path].Ino
+		if verified[number] {
+			continue
+		}
+		verified[number] = true
+		inode, err := volume.OpenInode(number)
+		if err != nil {
+			t.Errorf("%s (inode %d): %v", path, number, err)
+			continue
+		}
+		if checked, valid, err := verifyInodeCRC(inode); err != nil || !checked || !valid {
+			failures = append(failures, fmt.Sprintf("%s (inode %d): checked %v, valid %v, error %v",
+				path, number, checked, valid, err))
+		}
+	}
+	if len(failures) > 0 {
+		t.Errorf("%d of %d inodes failed checksum verification; the first: %s",
+			len(failures), len(verified), failures[0])
+	}
 }
 
 // checkFixtureWalkAccountsForEveryPath holds the walk contract against images

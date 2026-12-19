@@ -1,0 +1,61 @@
+{
+  "case": "freedblocks",
+  "generator": "mkfs.xfs version 6.6.0",
+  "oracle_used": "kernel mount and xfs_db",
+  "block_size": 4096,
+  "directory_block_size": 4096,
+  "root_inode": 128,
+  "total_paths": 1443,
+  "total_directories": 3,
+  "path_set_sha256": "18880fb82d9a89ece89f5221074195e3ee1b975d6e8b16e58f042d2169b80bab",
+  "attribute_set_sha256": "eef05e918cf0f83b251f81b4e527052657b72197b3dd2673323121a6a4e8d38a",
+  "directories": [
+    {
+      "path": "/",
+      "inode": 128,
+      "source_format": "short_form",
+      "entries": 2
+    },
+    {
+      "path": "/leafholes",
+      "inode": 131,
+      "source_format": "leaf",
+      "entries": 60
+    },
+    {
+      "path": "/nodeholes",
+      "inode": 262272,
+      "source_format": "node",
+      "entries": 1380
+    }
+  ],
+  "icount": 1600,
+  "ifree": 155,
+  "allocated_inodes": 1445,
+  "lazy_superblock_counters": true,
+  "metadata_inodes": [
+    129,
+    130
+  ],
+  "allocation_groups": [
+    {
+      "count": 128,
+      "free_count": 64
+    },
+    {
+      "count": 1472,
+      "free_count": 91
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    },
+    {
+      "count": 0,
+      "free_count": 0
+    }
+  ],
+  "reachable_inodes": 1443,
+  "unlinked_inode_count": 0,
+  "unreferenced_inodes": 0
+}

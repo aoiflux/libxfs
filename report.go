@@ -680,30 +680,37 @@ func (v *Volume) verifySuperblockCRC() (bool, bool, error) {
 		return false, false, nil
 	}
 
-	buf := make([]byte, superblockSize)
+	// The checksum covers the superblock's whole sector, not only the bytes its
+	// fields occupy, so on a volume with sectors over 512 bytes it sums more
+	// than superblockSize.
+	buf := make([]byte, v.sb.SectorSize)
 	if err := v.readAt(buf, 0); err != nil {
 		return true, false, wrapIOError("read", 0, len(buf), err)
 	}
 	if len(buf) < sbOffsetChecksum+checksumSize {
 		return true, false, wrapParseError(0, "superblock_crc", ErrInvalidSuperblock)
 	}
-
-	expected := binary.BigEndian.Uint32(buf[sbOffsetChecksum : sbOffsetChecksum+checksumSize])
-	actual := computeCRC32cWithZeroedField(buf, 224)
-	return true, actual == expected, nil
+	return true, metadataChecksumMatches(buf, sbOffsetChecksum), nil
 }
 
 func verifyInodeCRC(inode *Inode) (bool, bool, error) {
 	if inode == nil || inode.FormatVersion != 3 {
 		return false, false, nil
 	}
-	if len(inode.Raw) < 104 {
+	if len(inode.Raw) < inodeOffsetChecksum+checksumSize {
 		return true, false, wrapParseError(0, "inode_crc", ErrInvalidInode)
 	}
+	return true, metadataChecksumMatches(inode.Raw, inodeOffsetChecksum), nil
+}
 
-	expected := binary.BigEndian.Uint32(inode.Raw[100:104])
-	actual := computeCRC32cWithZeroedField(inode.Raw, 100)
-	return true, actual == expected, nil
+// metadataChecksumMatches reports whether the checksum stored at offset in a
+// v5 metadata structure is the crc32c of that structure with the field zeroed.
+//
+// XFS stores the checksum little-endian, unlike every other field of its
+// big-endian metadata, so it cannot be read the way its neighbours are.
+func metadataChecksumMatches(data []byte, offset int) bool {
+	stored := binary.LittleEndian.Uint32(data[offset : offset+checksumSize])
+	return stored == computeCRC32cWithZeroedField(data, offset)
 }
 
 func computeCRC32cWithZeroedField(data []byte, checksumOffset int) uint32 {

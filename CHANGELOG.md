@@ -9,13 +9,15 @@ and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 Nothing yet.
 
-## [0.5.0] - 2026-12-19
+## [0.5.0] - 2026-12-20
 
 A walk no longer loses part of a volume without saying so. The Go API is
-additive. A healthy volume walks, lists and reports exactly as it did in 0.4.1:
-the same entries, in the same order, with the same anomalies. Behaviour changes
-only on damaged images, where damage that used to list as a complete directory
-is now an error, and where one flipped bit could make a read never return.
+additive. A healthy volume walks and lists exactly as it did in 0.4.1: the same
+entries, in the same order, with the same anomalies. Its report changes in one
+way only: on a v5 volume it no longer calls every checksum corrupt (XFS-7).
+Every other change is on damaged images, where damage that used to list as a
+complete directory is now an error, and where one flipped bit could make a read
+never return.
 
 **The walk contract.** With `WalkOptions.Strict` set, a walk either delivers
 every entry reachable from its root or returns an error naming the path it
@@ -78,6 +80,21 @@ hard-linked file; it is reported so that a caller can account for every name.
 
 ### Fixed
 
+- **A report called every checksum of a healthy v5 volume corrupt** (XFS-7,
+  present since 0.2.0). XFS stores its metadata checksums little-endian, the one
+  exception to its big-endian layout, and the report read the superblock's and
+  every inode's big-endian. It also summed the superblock over 512 bytes, where
+  XFS sums the whole sector, which differs on a volume with larger sectors.
+  Every report on a v5 volume therefore said `superblock_crc_valid: false`,
+  carried `VERIFY_SUPERBLOCK_CRC_MISMATCH` and a `VERIFY_INODE_CRC_MISMATCH` on
+  every file, and failed with `ErrVerificationFailed` under
+  `VerificationModeStrict`. With every inode flagged, one that had really been
+  altered could not be told apart. Both checksums are now read as XFS writes
+  them, over what XFS covers: a healthy v5 volume's report carries none of
+  those anomalies, and a strict report succeeds. A v4 volume has no checksums,
+  so its report is unchanged. The tests that should have caught this built
+  their volumes without checksums, so they failed whichever way the field was
+  read.
 - **Directory data mapped past the end of the volume was never read**
   (XFS-1). The scan stops at the volume's capacity, a bound on a crafted
   `di_size`. On a valid volume that loses nothing, because XFS allocates
@@ -145,12 +162,16 @@ All three reach a walk as any other listing failure does: `DIRECTORY_LIST_FAILED
   account for every path its committed manifest records, hard links included
   through `SkipRevisit`. The images are built by `tools/corpus` and are not in
   the repository, so this runs only where they have been built.
-- None of those images holds a leaf- or node-format directory with a freed
+- None of those images held a leaf- or node-format directory with a freed
   data block. The `holes` case was meant to, but its deletions never empty a
   whole block. `tools/corpus/mkcorpus.sh` therefore gains a `freedblocks` case
   with one directory of each form, and the build stops unless both really have
-  a freed block. Its fixture has not been built yet; until it is, the XFS-6
-  check has run on in-memory fixtures only.
+  a freed block. Its manifest is committed with the others, both oracles agree
+  with it, and the XFS-6 check now runs on blocks the kernel freed.
+- Checksum verification is held against checksums XFS computed: the
+  superblock and every inode a walk reaches in each corpus image, about 91,000
+  inodes across the 19 v5 images, and, in memory, a volume with 1 KiB sectors,
+  which no corpus image has.
 - Concurrent walks with their own `OnSkip` callbacks are checked under
   `-race`.
 - Two fuzz targets join the CI smoke run. `FuzzWalkStrictNeverLosesEntries`

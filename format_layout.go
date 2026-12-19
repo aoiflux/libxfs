@@ -176,6 +176,9 @@ const (
 	// inode number of the next entry on an AGI unlinked chain, or agiNullInode
 	// at the end of one.
 	inodeOffsetNextUnlinked = 96
+	// inodeOffsetChecksum is di_crc, present only on v3 inodes. It covers the
+	// whole inode, the literal area included.
+	inodeOffsetChecksum     = 100
 	inodeOffsetCreationTime = 144
 	// inodeOffsetSelfInodeNumber is di_ino, present only on v3 inodes. An
 	// inode recording its own number lets a block found by scanning prove it
