@@ -707,7 +707,8 @@ code with this library, so `tools/corpus/` builds one.
 
 `tools/corpus/mkcorpus.sh` creates a corpus of real images spanning every
 directory format — short-form, block, leaf and node, each with both
-extent-mapped and b+tree-mapped data forks — plus punched holes, sparse and
+extent-mapped and b+tree-mapped data forks — plus leaf- and node-format
+directories with data blocks freed from their middle, punched holes, sparse and
 preallocated files, hardlinks, device nodes, 255-byte and non-ASCII names,
 1 KiB/4 KiB/16 KiB geometries, v4 and v4-without-ftype images, eight-allocation-
 group and sparse/dense inode-chunk images, one image with a directory block

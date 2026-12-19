@@ -309,6 +309,110 @@ case_holes() {
 	end_case
 }
 
+# Data blocks XFS freed from the middle of a leaf-format and a node-format
+# directory.
+#
+# Once a data block's last entry is removed, XFS unmaps the block, leaving a
+# hole below di_size. A block whose mapping was lost to damage looks exactly the
+# same, so libxfs checks every such hole against the directory's hash index,
+# which names the block of each live entry. The in-memory fixtures for that
+# check were written from the same reading of the format as the check itself;
+# only an image the kernel built can show that a hole it really left passes.
+# There is one directory per index form because a single leaf block and a
+# da-node tree over several leaves are read by different code.
+#
+# Names of about 240 bytes make every entry 256 bytes, so a 4 KiB data block
+# holds about fifteen. Entries fill data blocks in creation order, so deleting
+# a run of consecutive names several blocks long empties whole middle blocks,
+# and the entries after the run keep the last block, and so di_size, in place.
+# The long names also let the leaf-format directory span several data blocks
+# while its index still fits in one block.
+case_freedblocks() {
+	begin_case freedblocks
+	local prefix
+	prefix="$(repeat_byte e 236)"
+
+	fill_dir "$MOUNTPOINT/leafholes" "$prefix" 120
+	remove_run "$MOUNTPOINT/leafholes" "$prefix" 120 30 89
+
+	fill_dir "$MOUNTPOINT/nodeholes" "$prefix" 1500
+	remove_run "$MOUNTPOINT/nodeholes" "$prefix" 1500 600 719
+
+	end_case
+	require_freed_data_block leafholes leaf
+	require_freed_data_block nodeholes node
+}
+
+# remove_run deletes the entries numbered $4 to $5 that fill_dir created in $1
+# with prefix $2 and count $3, which sets how far fill_dir zero-padded them.
+# rm runs without -f, so a name that does not exist stops the build instead of
+# quietly deleting nothing.
+remove_run() {
+	local dir="$1" prefix="$2" count="$3" first="$4" last="$5"
+	local highest=$((count - 1))
+	seq -f "%0${#highest}g" "$first" "$last" \
+		| sed "s|^|$dir/$prefix|" \
+		| tr '\n' '\0' \
+		| xargs -0 rm --
+}
+
+# Where a directory's index spaces begin, in bytes: the leaf index at 32 GiB
+# and the free index at 64 GiB (XFS_DIR2_LEAF_OFFSET, XFS_DIR2_FREE_OFFSET).
+DIR2_LEAF_OFFSET=$((1 << 35))
+DIR2_FREE_OFFSET=$((2 << 35))
+
+# require_freed_data_block stops the build unless directory /$1 of the current
+# case, now unmounted, has the index form $2 and a data block XFS freed: fewer
+# data blocks mapped than di_size spans. How many entries fit in a block is the
+# kernel's business rather than this script's, so a deletion run can fall short
+# of a whole block, and the case would still build, still pass, and test
+# nothing.
+require_freed_data_block() {
+	local name="$1" want_form="$2"
+	local image="$CORPUS_ROOT/$CASE_NAME/image.img"
+	local inode block_size size data leaf free form
+
+	inode="$(xfs_db -r -c "blockget -n" -c "ncheck" "$image" 2>/dev/null \
+		| awk -v want="$name/." '$2 == want {print $1}')"
+	[ -n "$inode" ] || die "case $CASE_NAME: could not find the inode of /$name"
+
+	block_size="$(xfs_db -r -c "sb 0" -c "p blocksize" "$image" | awk '{print $3}')"
+	size="$(printf 'inode %s\np core.size\n' "$inode" | xfs_db -r "$image" \
+		| awk '$1 == "core.size" {print $3}')"
+	[ -n "$block_size" ] && [ -n "$size" ] \
+		|| die "case $CASE_NAME: could not read the geometry of /$name"
+
+	# Fields are found by name, as the oracle parser does, so that a change in
+	# xfs_db's columns cannot shift the values silently.
+	read -r data leaf free < <(printf 'inode %s\nbmap -d\n' "$inode" | xfs_db -r "$image" \
+		| awk -v leaf_start=$((DIR2_LEAF_OFFSET / block_size)) \
+		      -v free_start=$((DIR2_FREE_OFFSET / block_size)) '
+			/^data offset / {
+				for (i = 1; i < NF; i++) {
+					if ($i == "offset") offset = $(i + 1)
+					if ($i == "count") count = $(i + 1)
+				}
+				if (offset >= free_start) free += count
+				else if (offset >= leaf_start) leaf += count
+				else data += count
+			}
+			END { printf "%d %d %d\n", data, leaf, free }')
+
+	if [ "$free" -gt 0 ]; then
+		form=node
+	elif [ "$leaf" -gt 0 ]; then
+		form=leaf
+	else
+		form=block
+	fi
+	[ "$form" = "$want_form" ] \
+		|| die "case $CASE_NAME: /$name is in $form form, not $want_form"
+	[ $((data * block_size)) -lt "$size" ] \
+		|| die "case $CASE_NAME: /$name has no freed data block ($data blocks mapped, di_size $size)"
+
+	log "case $CASE_NAME: /$name is in $form form with $((size / block_size - data)) freed data blocks"
+}
+
 # Non-directory inode shapes: sparse, preallocated (unwritten), heavily
 # fragmented (b+tree-mapped data fork), hardlinked, symlinked and special.
 case_files() {
@@ -796,7 +900,7 @@ case_manyag() {
 	IMAGE_SIZE="$previous_size"
 }
 
-ALL_CASES="sf block leaf node btree dirblk16k holes files names v4 v4noftype geom1k mixed damaged deleted orphan sparse nosparse manyag dirtylog logbuf256k"
+ALL_CASES="sf block leaf node btree dirblk16k holes freedblocks files names v4 v4noftype geom1k mixed damaged deleted orphan sparse nosparse manyag dirtylog logbuf256k"
 
 main() {
 	require_root

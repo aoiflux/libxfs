@@ -144,10 +144,13 @@ All three reach a walk as any other listing failure does: `DIRECTORY_LIST_FAILED
 - The corpus fixture images are walked under `Strict`, and each walk must
   account for every path its committed manifest records, hard links included
   through `SkipRevisit`. The images are built by `tools/corpus` and are not in
-  the repository, so this runs only where they have been built. None of them
-  holds a leaf- or node-format directory with a
-  freed data block, so the XFS-6 check has run on in-memory fixtures only; a
-  corpus case for it belongs in `tools/corpus/mkcorpus.sh`.
+  the repository, so this runs only where they have been built.
+- None of those images holds a leaf- or node-format directory with a freed
+  data block. The `holes` case was meant to, but its deletions never empty a
+  whole block. `tools/corpus/mkcorpus.sh` therefore gains a `freedblocks` case
+  with one directory of each form, and the build stops unless both really have
+  a freed block. Its fixture has not been built yet; until it is, the XFS-6
+  check has run on in-memory fixtures only.
 - Concurrent walks with their own `OnSkip` callbacks are checked under
   `-race`.
 - Two fuzz targets join the CI smoke run. `FuzzWalkStrictNeverLosesEntries`
