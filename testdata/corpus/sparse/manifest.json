@@ -5,39 +5,33 @@
   "block_size": 4096,
   "directory_block_size": 4096,
   "root_inode": 128,
-  "total_paths": 14204,
-  "total_directories": 4,
-  "path_set_sha256": "4f1e43cde34d1ecc3bfc9068f146c597d9826b5518c5f6524018cfcccb020ea0",
-  "attribute_set_sha256": "8ece7a1497bfb52d166da268931dcd3d119667efa8d6caef1044f618117a6aac",
+  "total_paths": 1203,
+  "total_directories": 3,
+  "path_set_sha256": "abe4f1fb1c930177942110203bff83bb25dac1b77f4c54f15ecf7b1121c2ed3d",
+  "attribute_set_sha256": "737c811a88f3aa3525b3a2aea28e1477b62453b6b100ef7abc55f70b6ff185c4",
   "directories": [
     {
       "path": "/",
       "inode": 128,
       "source_format": "short_form",
-      "entries": 3
+      "entries": 2
     },
     {
       "path": "/after",
-      "inode": 655488,
+      "inode": 334,
       "source_format": "node",
-      "entries": 2000
+      "entries": 1000
     },
     {
       "path": "/before",
       "inode": 131,
       "source_format": "leaf",
       "entries": 200
-    },
-    {
-      "path": "/sieve",
-      "inode": 262272,
-      "source_format": "node",
-      "entries": 12000
     }
   ],
-  "icount": 14336,
-  "ifree": 130,
-  "allocated_inodes": 14206,
+  "icount": 1216,
+  "ifree": 11,
+  "allocated_inodes": 1205,
   "lazy_superblock_counters": true,
   "metadata_inodes": [
     129,
@@ -45,23 +39,23 @@
   ],
   "allocation_groups": [
     {
-      "count": 256,
-      "free_count": 52
+      "count": 1216,
+      "free_count": 11
     },
     {
-      "count": 12032,
-      "free_count": 31
+      "count": 0,
+      "free_count": 0
     },
     {
-      "count": 2048,
-      "free_count": 47
+      "count": 0,
+      "free_count": 0
     },
     {
       "count": 0,
       "free_count": 0
     }
   ],
-  "reachable_inodes": 14204,
+  "reachable_inodes": 1203,
   "unlinked_inode_count": 0,
   "unreferenced_inodes": 0
 }

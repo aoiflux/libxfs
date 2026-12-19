@@ -55,12 +55,11 @@ func checkFileOffsetMatchesLogicalBlock(t *testing.T, caseName string, v *Volume
 // fragmented file with a hole in it.
 //
 // It is named rather than searched for, because the obvious candidates do not
-// hold one. The "holes" and "sparse" corpus cases were built to exercise sparse
-// layouts, but xfs_metadump discards file data, and in the committed restores
-// every non-directory inode comes back with size zero and no extents at all -
-// 351 of them in "holes" and 14202 in "sparse", none with a single run. The
-// "files" case is the one whose layout survived: two of its files are
-// fragmented, and both have a hole.
+// hold one. Despite their names, the "holes" corpus case holds a directory with
+// a freed block and "sparse" holds sparse inode chunks, and every regular file
+// in either is created empty, with no extents at all. The "files" case is the
+// one that writes file data: two of its files are fragmented, and both have a
+// hole.
 //
 // Anything asserting something about fragmentation against those two cases
 // passes without testing it.

@@ -441,6 +441,47 @@ func TestEnumerateAllocatedInodesSkipsSparseHoles(t *testing.T) {
 	}
 }
 
+// TestSparseFixtureHoldsKernelSparseChunks checks the sparse corpus fixture for
+// what it was built to hold: inode chunks the kernel could allocate only part
+// of.
+//
+// The test above checks hole masks against a record written from this
+// package's own reading of the format. Only an image the kernel made can show
+// that the reading is right. A rebuild that came out with whole chunks only
+// would leave the oracle tests passing without testing a hole mask at all, and
+// this is the test that notices. The walk must also reconcile with the AGI
+// headers and with the free inode b-tree, which carries the same sparse record
+// wherever a sparse chunk has a free inode.
+func TestSparseFixtureHoldsKernelSparseChunks(t *testing.T) {
+	volume := openCapabilityFixture(t, "sparse")
+
+	chunks, sparse, sparseWithFree := 0, 0, 0
+	result, err := volume.WalkInodeChunks(context.Background(),
+		InodeEnumerationOptions{VerifyFreeInodeBtree: true},
+		func(chunk InodeChunk) error {
+			chunks++
+			if chunk.HoleMask != 0 {
+				sparse++
+				if chunk.FreeCount > 0 {
+					sparseWithFree++
+				}
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("WalkInodeChunks: %v", err)
+	}
+	if sparse == 0 {
+		t.Fatalf("none of the sparse fixture's %d inode chunks is sparse, so nothing tests a hole mask "+
+			"on an image the kernel made; rebuild it with tools/corpus/mkcorpus.sh sparse", chunks)
+	}
+	if !result.Balanced || len(result.Anomalies) != 0 {
+		t.Fatalf("the walk over %d sparse chunks did not reconcile: balanced %v, anomalies %+v",
+			sparse, result.Balanced, result.Anomalies)
+	}
+	t.Logf("%d of %d chunks are sparse, %d of those with free inodes", sparse, chunks, sparseWithFree)
+}
+
 // TestEnumerateAllocatedInodesExcludesFreeSlots checks that free slots are
 // counted but not enumerated.
 //

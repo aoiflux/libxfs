@@ -163,13 +163,26 @@ All three reach a walk as any other listing failure does: `DIRECTORY_LIST_FAILED
   through `SkipRevisit`. The images are built by `tools/corpus` and are not in
   the repository, so this runs only where they have been built.
 - None of those images held a leaf- or node-format directory with a freed
-  data block. The `holes` case was meant to, but its deletions never empty a
-  whole block. `tools/corpus/mkcorpus.sh` therefore gains a `freedblocks` case
-  with one directory of each form, and the build stops unless both really have
-  a freed block. Its manifest is committed with the others, both oracles agree
-  with it, and the XFS-6 check now runs on blocks the kernel freed.
+  data block. The `holes` case was meant to, but its deletions never emptied a
+  whole block. `tools/corpus/mkcorpus.sh` gains a `freedblocks` case with one
+  directory of each form, and `holes` now deletes a run that covers a whole
+  block; its directory then shrinks from node form back to leaf form with the
+  hole in place, a path to that shape the other case does not take. The build
+  stops unless each of the three directories really has a freed block, in the
+  form expected. Their manifests are committed with the others, both oracles
+  agree with them, and the XFS-6 check now runs on blocks the kernel freed.
+- The `sparse` case never held a sparse inode chunk, so the corpus tests
+  passed over hole masks without reading one: its files were created empty,
+  and its deletions named files that did not exist. It now cuts free space
+  into holes too short for a whole chunk and long enough for half of one, so
+  the kernel can only allocate half chunks, and the build stops unless the
+  inode b-tree records some. The fixture has 30, and libxfs's reading of them
+  agrees with bulkstat, with xfs_db's AGI counts, and with the free inode
+  b-tree's copy of the one that still has free inodes.
+  `TestSparseFixtureHoldsKernelSparseChunks` fails if a rebuild comes out
+  without one.
 - Checksum verification is held against checksums XFS computed: the
-  superblock and every inode a walk reaches in each corpus image, about 91,000
+  superblock and every inode a walk reaches in each corpus image, about 78,000
   inodes across the 19 v5 images, and, in memory, a volume with 1 KiB sectors,
   which no corpus image has.
 - Concurrent walks with their own `OnSkip` callbacks are checked under

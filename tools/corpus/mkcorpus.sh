@@ -50,7 +50,7 @@ require_root() {
 
 require_tools() {
 	local missing=()
-	for tool in mkfs.xfs xfs_db xfs_info xfs_io xfs_freeze xfs_logprint setfattr truncate mknod; do
+	for tool in mkfs.xfs xfs_db xfs_info xfs_io xfs_freeze xfs_logprint setfattr truncate mknod fallocate; do
 		command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 	done
 	[ ${#missing[@]} -eq 0 ] || die "missing tools: ${missing[*]} (apt install xfsprogs attr)"
@@ -302,11 +302,24 @@ case_dirblk16k() {
 # Holes punched into the middle of a directory's data space. Entries occupy
 # data blocks in creation order, so deleting a contiguous creation-order range
 # empties whole blocks and XFS frees them, leaving a gap below di_size.
+#
+# Four-character names make every entry 16 bytes, so a 4 KiB data block holds
+# about 250, and the second block holds roughly f250 to f501. Deleting f200 to
+# f549 empties it with room to spare on both sides, so the case does not hang on
+# the exact count; the names after the run keep the last block, and so di_size,
+# in place.
+#
+# Six hundred names need more hash index than one leaf block holds, so the
+# directory grows into node form. With 250 left, XFS merges the index back into
+# one leaf block and returns the directory to leaf form, hole and all. That is
+# a different path to a leaf directory with a hole from the one freedblocks
+# takes, which never leaves leaf form.
 case_holes() {
 	begin_case holes
 	fill_dir "$MOUNTPOINT/holed" f 600
-	seq -w 150 400 | sed "s|^|$MOUNTPOINT/holed/f|" | tr '\n' '\0' | xargs -0 rm -f
+	remove_run "$MOUNTPOINT/holed" f 600 200 549
 	end_case
+	require_freed_data_block holed leaf
 }
 
 # Data blocks XFS freed from the middle of a leaf-format and a node-format
@@ -838,26 +851,176 @@ snapshot_dirty_log() {
 # superblock feature bit does. A parser that reads the wrong one still produces
 # plausible numbers, which is why both layouts need an image.
 #
-# The fragmentation below is an attempt to make the kernel allocate a chunk that
-# genuinely has holes, by leaving no run of free blocks long enough for a whole
-# one. It is not guaranteed to succeed, and nothing asserts that it did; the
-# oracle records what the image actually contains either way, and the layout
-# coverage is the point.
+# The kernel allocates part of a chunk only when it cannot place a whole one.
+# The files in /before get whole chunks from a fresh volume; those in /after are
+# created once fragment_free_space has left room for half chunks only. The two
+# files that did the fragmenting are removed before the case ends, and the
+# chunks stay as they were allocated.
 case_sparse() {
 	begin_case sparse -i sparse=1
+	local fill_a="$MOUNTPOINT/fill.a" fill_b="$MOUNTPOINT/fill.b"
 
 	fill_dir "$MOUNTPOINT/before" f 200
+	fragment_free_space "$fill_a" "$fill_b"
+	fill_dir "$MOUNTPOINT/after" f 1000
+	rm -- "$fill_a" "$fill_b"
 
-	# Fill the filesystem with single-block files, then remove every other one,
-	# so free space is a sieve rather than a run.
-	fill_dir "$MOUNTPOINT/sieve" s 12000
-	local i
-	for i in $(seq 0 2 11999); do
-		printf '%s/sieve/s%06d\0' "$MOUNTPOINT" "$i"
-	done | xargs -0 rm -f
-
-	fill_dir "$MOUNTPOINT/after" f 2000
 	end_case
+	require_sparse_inode_chunks
+}
+
+# One hole in every SPARSE_HOLE_EVERY chunk-sized groups of the first fill. In
+# each allocation group the holes then add up to many times the few hundred
+# blocks its reservations leave free, which the refill has to swallow before it
+# reaches them; see fragment_free_space.
+SPARSE_HOLE_EVERY=4
+
+# How many holes the refill gives back. They are the room /after allocates in:
+# half a chunk per 32 inodes, and the blocks of its directory.
+SPARSE_HOLES_RETURNED=64
+
+# xfs_io's bmap counts in 512-byte basic blocks.
+BASIC_BLOCK_BYTES=512
+
+# fragment_free_space leaves the mounted volume with free space only in holes
+# too short for a whole inode chunk but long enough for half of one, and with
+# some room to allocate in them. $1 and $2 are files it creates to do so.
+#
+# The allocator checks an allocation group's longest free extent before it
+# searches, and asks for the length plus the alignment slack: a whole chunk of
+# C blocks aligned to C needs 2C - 1, half a chunk C - 1 (15 and 7 with 512-byte
+# inodes and 4 KiB blocks). Each hole is C + C/2 - 1 blocks starting half a
+# chunk into a C-block group: long enough for half a chunk on either side of the
+# group boundary, too short for a whole one, and with no C-aligned run of C in
+# it for a search to find.
+#
+# Punching the holes into a file that fills the volume is not enough on its
+# own. What the per-group reservations hold back stays free in long runs, and a
+# whole chunk fits in those. So a second file fills the volume again. The
+# allocator hands out the longest free extents first, so it takes those runs
+# and stops with only holes left. Giving back some of the holes it took leaves
+# room to allocate, and still nowhere a whole chunk fits.
+#
+# The reserve pool is emptied first, for the same reason: otherwise each fill
+# stops a pool's worth of blocks short, and those blocks can be anywhere.
+fragment_free_space() {
+	local fill_a="$1" fill_b="$2" block_size chunk half hole refilled count
+	block_size="$(stat -f -c %S "$MOUNTPOINT")"
+	read -r chunk half < <(xfs_db -r -c "sb 0" -c "p inoalignmt spino_align" "$IMAGE_PATH" \
+		| awk '{printf "%s ", $3} END {print ""}')
+	[ -n "$chunk" ] && [ -n "$half" ] && [ "$half" -gt 0 ] && [ "$half" -lt "$chunk" ] \
+		|| die "case $CASE_NAME: no sparse inode geometry (inoalignmt '$chunk', spino_align '$half')"
+	hole=$((chunk + half - 1))
+
+	[[ "$(xfs_io -x -c "resblks 0" "$MOUNTPOINT")" == "reserved blocks = 0"* ]] \
+		|| die "case $CASE_NAME: could not empty the reserve pool"
+
+	fill_free_space "$fill_a" "$block_size"
+	file_extents "$fill_a" "$block_size" \
+		| awk -v chunk="$chunk" -v half="$half" -v hole="$hole" -v every="$SPARSE_HOLE_EVERY" '
+			# Each hole keeps a block of the fill on both sides, so that it
+			# cannot merge with free space next to it.
+			{
+				file_block = $1; start = $2; blocks = $3
+				for (group = int((start + chunk - 1) / chunk); ; group++) {
+					first = group * chunk + half
+					if (first + hole >= start + blocks) break
+					if (group % every != 0 || first <= start) continue
+					print file_block + first - start, hole
+				}
+			}' \
+		| punch_holes "$fill_a" "$block_size"
+
+	fill_free_space "$fill_b" "$block_size"
+	refilled="$(file_extents "$fill_b" "$block_size" \
+		| awk -v chunk="$chunk" -v half="$half" -v hole="$hole" '$3 == hole && $2 % chunk == half {print $1}')"
+	count="$(grep -c . <<< "$refilled" || true)"
+	[ "$count" -ge "$SPARSE_HOLES_RETURNED" ] \
+		|| die "case $CASE_NAME: the refill took only $count holes, fewer than the $SPARSE_HOLES_RETURNED to give back"
+
+	# Returned holes are spread evenly through the second file, and so across
+	# the allocation groups it filled in turn.
+	awk -v want="$SPARSE_HOLES_RETURNED" -v total="$count" -v hole="$hole" '
+		(NR - 1) % int(total / want) == 0 && returned < want { returned++; print $1, hole }' <<< "$refilled" \
+		| punch_holes "$fill_b" "$block_size"
+
+	log "case $CASE_NAME: free space cut into $hole-block holes; $SPARSE_HOLES_RETURNED of them free to allocate in"
+}
+
+# punch_holes frees, in file $1 with block size $2, each range read from stdin as
+# "<first file block> <length in blocks>".
+punch_holes() {
+	local file="$1" block_size="$2" first length
+	while read -r first length; do
+		fallocate --punch-hole -o $((first * block_size)) -l $((length * block_size)) "$file"
+	done
+}
+
+# fill_free_space preallocates all the free space of the mounted volume to a new
+# file $1, given the block size $2. A request for everything fails, because the
+# file's extent map needs blocks of its own, so a failed request is halved and
+# retried until not one more block can be had.
+fill_free_space() {
+	local file="$1" block_size="$2" offset=0 length output
+	length=$(( $(df --output=avail -B"$block_size" "$MOUNTPOINT" | tail -n 1) ))
+	: > "$file"
+	while [ "$length" -gt 0 ]; do
+		if output="$(LC_ALL=C fallocate -o $((offset * block_size)) -l $((length * block_size)) "$file" 2>&1)"; then
+			offset=$((offset + length))
+		elif [[ "$output" == *"No space left on device"* ]]; then
+			length=$((length / 2))
+		else
+			die "case $CASE_NAME: fallocate failed: $output"
+		fi
+	done
+}
+
+# file_extents prints each mapped extent of file $1 on the mounted volume, given
+# the block size $2, as "<file block> <block in its allocation group> <length>".
+# Inode chunk alignment is relative to the allocation group, so that is where
+# the second column is counted from.
+file_extents() {
+	local file="$1" block_size="$2"
+	xfs_io -c "bmap -v" "$file" | awk -v per=$((block_size / BASIC_BLOCK_BYTES)) '
+		$3 == "hole" { next }
+		$2 ~ /^\[[0-9]+\.\.[0-9]+\]:$/ {
+			split(substr($2, 2, length($2) - 3), file_range, /\.\./)
+			split(substr($5, 2, length($5) - 2), group_range, /\.\./)
+			print file_range[1] / per, group_range[1] / per, (file_range[2] - file_range[1] + 1) / per
+		}'
+}
+
+# require_sparse_inode_chunks stops the build unless an inode b-tree record of
+# the current case, now unmounted, has a hole mask. Whether the kernel allocates
+# part of a chunk is its decision rather than this script's, and a case that got
+# only whole chunks would still build and pass while testing nothing.
+require_sparse_inode_chunks() {
+	local image="$CORPUS_ROOT/$CASE_NAME/image.img"
+	local agcount ag sparse=0 found
+	agcount="$(xfs_db -r -c "sb 0" -c "p agcount" "$image" | awk '{print $3}')"
+	[ -n "$agcount" ] || die "case $CASE_NAME: could not read agcount"
+
+	# The record fields are found by name from the header btdump prints, as
+	# require_freed_data_block does with bmap. Only lines with as many fields
+	# as the header are records; an interior block's keys have one.
+	for ((ag = 0; ag < agcount; ag++)); do
+		found="$(xfs_db -r -c "agi $ag" -c "addr root" -c "btdump" "$image" | awk '
+			/^recs\[/ {
+				fields = $0; sub(/^[^=]*= \[/, "", fields); sub(/\].*$/, "", fields)
+				count = split(fields, names, ",")
+				for (i = 1; i <= count; i++) if (names[i] == "holemask") column = i
+				next
+			}
+			column && /^[0-9]+:\[/ {
+				record = $0; sub(/^[0-9]+:\[/, "", record); sub(/\].*$/, "", record)
+				if (split(record, values, ",") == count && values[column] != 0) sparse++
+			}
+			END { print sparse + 0 }')"
+		sparse=$((sparse + found))
+	done
+
+	[ "$sparse" -gt 0 ] || die "case $CASE_NAME: no inode chunk is sparse, so the case tests nothing"
+	log "case $CASE_NAME: $sparse sparse inode chunks"
 }
 
 # The same shape without the feature, so the classic record layout is covered by

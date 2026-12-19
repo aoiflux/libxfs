@@ -13,14 +13,14 @@ package libxfs
 // actually occurs. The cases are chosen so that between them they reach every
 // site:
 //
-//   - files is the one whose file extents survived xfs_metadump, so it carries
-//     the great majority of the fork ranges - see fragmentedFileFixture.
+//   - files is the one that writes file data, so it carries the great majority
+//     of the fork ranges - see fragmentedFileFixture.
 //   - manyag is where a base-offset bug and an allocation-group resolution bug
 //     would otherwise produce the same symptom, which a single-group image
 //     cannot distinguish.
 //   - dirtylog and orphan carry log records and log items.
-//   - holes and sparse contribute directory forks and little else, their file
-//     data having been discarded by the metadump restore.
+//   - holes and sparse contribute directory forks and little else, since every
+//     file in them is created empty.
 //
 // One site - the extent-free log item - is reached by no fixture at all, and
 // has a test of its own below.

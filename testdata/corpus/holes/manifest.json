@@ -5,10 +5,10 @@
   "block_size": 4096,
   "directory_block_size": 4096,
   "root_inode": 128,
-  "total_paths": 351,
+  "total_paths": 252,
   "total_directories": 2,
-  "path_set_sha256": "afe76034c16e661cad379373b289b4659acdba2eb2aa2ee30cf3717523d7aa2f",
-  "attribute_set_sha256": "50e65aa68177ef47599f30472aa74985b1404e218238cfb1ba6cad95bc237a5a",
+  "path_set_sha256": "19222fb1e8166310e1d16d4a07480589dd17e09444cc18e4d6070dbd5c56d086",
+  "attribute_set_sha256": "0f1d3ca756514514460338272c1c2277c8ac0679c84606a58cd0dce580f828b5",
   "directories": [
     {
       "path": "/",
@@ -19,13 +19,13 @@
     {
       "path": "/holed",
       "inode": 131,
-      "source_format": "node",
-      "entries": 349
+      "source_format": "leaf",
+      "entries": 250
     }
   ],
-  "icount": 448,
-  "ifree": 95,
-  "allocated_inodes": 353,
+  "icount": 384,
+  "ifree": 130,
+  "allocated_inodes": 254,
   "lazy_superblock_counters": true,
   "metadata_inodes": [
     129,
@@ -33,8 +33,8 @@
   ],
   "allocation_groups": [
     {
-      "count": 448,
-      "free_count": 95
+      "count": 384,
+      "free_count": 130
     },
     {
       "count": 0,
@@ -49,7 +49,7 @@
       "free_count": 0
     }
   ],
-  "reachable_inodes": 351,
+  "reachable_inodes": 252,
   "unlinked_inode_count": 0,
   "unreferenced_inodes": 0
 }
