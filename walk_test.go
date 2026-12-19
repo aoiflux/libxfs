@@ -25,22 +25,25 @@ func collectWalk(t *testing.T, volume *Volume, rootInode uint64) []string {
 	return seen
 }
 
+// walkFixtureTreeOrder is what a walk of newWalkFixtureTree visits, as
+// "path inode parent": depth first, siblings in name order, the root itself
+// not visited, and the twice-named inode reached once under the path the walk
+// found first.
+var walkFixtureTreeOrder = []string{
+	"/alpha.txt 34 32",
+	"/empty 36 32",
+	"/mid 35 32",
+	"/mid/nested 37 35",
+	"/mid/nested/again.dat 38 37",
+	"/zulu.bin 33 32",
+}
+
 func TestWalkVisitsEveryEntryInOrder(t *testing.T) {
 	volume := newWalkFixtureTree(t).open(t)
 	defer volume.Close()
 
 	got := collectWalk(t, volume, fixtureRootInode)
-
-	// Depth first, siblings in name order, the root itself not visited, and the
-	// twice-named inode reached once under the path the walk found first.
-	want := []string{
-		"/alpha.txt 34 32",
-		"/empty 36 32",
-		"/mid 35 32",
-		"/mid/nested 37 35",
-		"/mid/nested/again.dat 38 37",
-		"/zulu.bin 33 32",
-	}
+	want := walkFixtureTreeOrder
 	if len(got) != len(want) {
 		t.Fatalf("walk visited %d entries, want %d: %v", len(got), len(want), got)
 	}

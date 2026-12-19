@@ -147,17 +147,19 @@ func TestListDirectoryEntriesLargeDirectoryBlock(t *testing.T) {
 }
 
 // TestListDirectoryEntriesSkipsHoles covers freed data blocks, which XFS
-// punches out of the directory's logical space.
+// punches out of the directory's logical space. Index 1 below is mapped by
+// nothing, so it reads back as zeros without ever having been a block of
+// anything; compare TestListDirectoryEntriesRejectsZeroedMappedBlock. The hash
+// index names no entry there, which is what makes it a hole and not a lost
+// block; compare TestListDirectoryEntriesRejectsLostMiddleBlock.
 func TestListDirectoryEntriesSkipsHoles(t *testing.T) {
 	image := newFixtureImage(5, 0)
 
 	first := append(dotEntries(fixtureFirstInode, fixtureRootInode), namedEntries("a", 5, 100)...)
-	blocks := [][]byte{
-		image.buildDirectoryBlock(image.directoryDataMagic(), first),
-		make([]byte, image.dirBlockSize), // hole
-		image.buildDirectoryBlock(image.directoryDataMagic(), namedEntries("c", 5, 300)),
-	}
-	image.addBlockDirectory(fixtureFirstInode, blocks)
+	image.addIndexedDirectory(fixtureFirstInode, 3*uint64(image.dirBlockSize), map[uint64][]fixtureEntry{
+		0: first,
+		2: namedEntries("c", 5, 300),
+	})
 	linkRoot(image, fixtureFirstInode)
 
 	volume := image.open(t)
@@ -170,6 +172,427 @@ func TestListDirectoryEntriesSkipsHoles(t *testing.T) {
 	}
 	if len(listing.Anomalies) != 0 {
 		t.Fatalf("a hole is normal and must not raise anomalies: %+v", listing.Anomalies)
+	}
+}
+
+// assertDirectoryParseError checks that err is the ParseError a damaged
+// directory listing reports, naming the field and offset of the damage.
+func assertDirectoryParseError(t *testing.T, err error, field string, offset int64) {
+	t.Helper()
+	if !errors.Is(err, ErrInvalidInode) {
+		t.Fatalf("err = %v, want one wrapping ErrInvalidInode", err)
+	}
+	var parseErr *ParseError
+	if !errors.As(err, &parseErr) {
+		t.Fatalf("err = %v, want a *ParseError", err)
+	}
+	if parseErr.Field != field || parseErr.Offset != offset {
+		t.Fatalf("ParseError field=%q offset=%d, want field=%q offset=%d",
+			parseErr.Field, parseErr.Offset, field, offset)
+	}
+}
+
+// TestListDirectoryEntriesRejectsZeroedMappedBlock is XFS-1: a block the
+// extent map points at that reads back as nothing but zeros. Every directory
+// block begins with a magic number, so this was never a directory block. It
+// is damage, or a region of a sparse disk image that was never written, and
+// whatever entries it held are gone. Treating it as a hole lost them without
+// a word: the rest of the directory came back with no error, and a directory
+// of one block listed as empty, which reads as every file in it deleted.
+func TestListDirectoryEntriesRejectsZeroedMappedBlock(t *testing.T) {
+	for _, formatVersion := range []uint8{4, 5} {
+		for _, dirBlockLog := range []uint8{0, 1} {
+			name := "v" + itoa(int(formatVersion)) + "/dirblklog" + itoa(int(dirBlockLog))
+
+			t.Run(name+"/data", func(t *testing.T) {
+				image := newFixtureImage(formatVersion, dirBlockLog)
+				dirBlockSize := uint64(image.dirBlockSize)
+				first := append(dotEntries(fixtureFirstInode, fixtureRootInode), namedEntries("a", 5, 100)...)
+				image.addMappedDirectory(fixtureFirstInode, 3*dirBlockSize, map[uint64][]byte{
+					0: image.buildDirectoryBlock(image.directoryDataMagic(), first),
+					2: make([]byte, dirBlockSize),
+				})
+				linkRoot(image, fixtureFirstInode)
+				volume := image.open(t)
+				defer volume.Close()
+
+				entries, err := volume.ListDirectoryEntries(fixtureFirstInode)
+				assertDirectoryParseError(t, err, "directory_block_zeroed", int64(2*dirBlockSize))
+				// What the intact block held still comes back alongside the error.
+				if len(entries) != 5 {
+					t.Fatalf("got %d entries alongside the error, want the 5 in block 0", len(entries))
+				}
+
+				listing, err := volume.ListDirectoryEntriesWithOptions(fixtureFirstInode,
+					DirectoryScanOptions{BestEffort: true})
+				if err != nil {
+					t.Fatalf("a best-effort scan failed: %v", err)
+				}
+				if !hasAnomaly(listing.Anomalies, "directory_block_zeroed") {
+					t.Fatalf("a best-effort scan recorded no directory_block_zeroed: %+v", listing.Anomalies)
+				}
+			})
+
+			t.Run(name+"/block", func(t *testing.T) {
+				image := newFixtureImage(formatVersion, dirBlockLog)
+				image.addBlockDirectory(fixtureFirstInode, [][]byte{make([]byte, image.dirBlockSize)})
+				linkRoot(image, fixtureFirstInode)
+				volume := image.open(t)
+				defer volume.Close()
+
+				entries, err := volume.ListDirectoryEntries(fixtureFirstInode)
+				assertDirectoryParseError(t, err, "directory_block_zeroed", 0)
+				if len(entries) != 0 {
+					t.Fatalf("a directory whose only block is zeros listed %d entries", len(entries))
+				}
+			})
+		}
+	}
+}
+
+// TestListDirectoryEntriesRejectsDataBeyondVolume is the other half of XFS-1
+// that loses entries. A directory's scan stops at the volume's capacity,
+// because no valid directory reaches past it: XFS places a new data block at
+// the lowest unused logical block. A damaged extent map can still put one
+// there, and the kernel, which follows the map, would read it. Stopping short
+// lost its entries and said nothing.
+func TestListDirectoryEntriesRejectsDataBeyondVolume(t *testing.T) {
+	image := newFixtureImage(5, 0)
+	dirBlockSize := uint64(image.dirBlockSize)
+	beyondVolume := uint64(fixtureAGBlocks) * 2
+
+	first := append(dotEntries(fixtureFirstInode, fixtureRootInode), namedEntries("a", 5, 100)...)
+	image.addMappedDirectory(fixtureFirstInode, (beyondVolume+1)*dirBlockSize, map[uint64][]byte{
+		0:            image.buildDirectoryBlock(image.directoryDataMagic(), first),
+		beyondVolume: image.buildDirectoryBlock(image.directoryDataMagic(), namedEntries("z", 5, 300)),
+	})
+	linkRoot(image, fixtureFirstInode)
+	volume := image.open(t)
+	defer volume.Close()
+
+	entries, err := volume.ListDirectoryEntries(fixtureFirstInode)
+	capacity := int64(fixtureAGBlocks) * fixtureBlockSize
+	assertDirectoryParseError(t, err, "directory_data_beyond_volume", capacity)
+	if len(entries) != 5 {
+		t.Fatalf("got %d entries alongside the error, want the 5 in block 0", len(entries))
+	}
+
+	listing, err := volume.ListDirectoryEntriesWithOptions(fixtureFirstInode, DirectoryScanOptions{BestEffort: true})
+	if err != nil {
+		t.Fatalf("a best-effort scan failed: %v", err)
+	}
+	if !hasAnomaly(listing.Anomalies, "directory_data_beyond_volume") {
+		t.Fatalf("a best-effort scan recorded no directory_data_beyond_volume: %+v", listing.Anomalies)
+	}
+}
+
+// TestCorruptDirectorySizeAloneIsNotAnError pins the part of XFS-1 that loses
+// nothing. A di_size past the volume and past the 32 GiB data space clamps the
+// scan twice, but when nothing is mapped beyond the clamp no entry can have
+// been missed, so the listing is whole and must not be refused.
+func TestCorruptDirectorySizeAloneIsNotAnError(t *testing.T) {
+	image := newFixtureImage(5, 0)
+	entries := append(dotEntries(fixtureFirstInode, fixtureRootInode),
+		fixtureEntry{name: "alpha", inodeNumber: 40, fileType: DirEntryFileTypeRegularFile})
+	image.addBlockDirectory(fixtureFirstInode, [][]byte{
+		image.buildDirectoryBlock(image.directoryBlockMagic(), entries),
+	})
+	linkRoot(image, fixtureFirstInode)
+	image.setInodeSize(fixtureFirstInode, 1<<62)
+	volume := image.open(t)
+	defer volume.Close()
+
+	listing, err := volume.ListDirectoryEntriesReport(fixtureFirstInode)
+	if err != nil {
+		t.Fatalf("a corrupt di_size with nothing mapped past the volume was refused: %v", err)
+	}
+	assertNames(t, listing.Entries, "alpha")
+	for _, code := range []string{"directory_size_exceeds_data_space", "directory_size_exceeds_volume"} {
+		if !hasAnomaly(listing.Anomalies, code) {
+			t.Errorf("no %s anomaly: %+v", code, listing.Anomalies)
+		}
+	}
+}
+
+// TestListDirectoryEntriesRejectsMissingFirstBlock is XFS-5. A directory's
+// first data block holds "." and "..", which XFS never removes, so that block
+// is never freed and is never a hole. With nothing mapped there - its extent
+// record zeroed, or moved where no scan reads - the scan took it for a freed
+// block: the rest of the directory came back with no error, and a directory of
+// one block listed as empty.
+func TestListDirectoryEntriesRejectsMissingFirstBlock(t *testing.T) {
+	for _, formatVersion := range []uint8{4, 5} {
+		for _, dirBlockLog := range []uint8{0, 1} {
+			name := "v" + itoa(int(formatVersion)) + "/dirblklog" + itoa(int(dirBlockLog))
+
+			t.Run(name+"/data", func(t *testing.T) {
+				image := newFixtureImage(formatVersion, dirBlockLog)
+				image.addMappedDirectory(fixtureFirstInode, 3*uint64(image.dirBlockSize), map[uint64][]byte{
+					1: image.buildDirectoryBlock(image.directoryDataMagic(), namedEntries("b", 5, 200)),
+					2: image.buildDirectoryBlock(image.directoryDataMagic(), namedEntries("c", 5, 300)),
+				})
+				linkRoot(image, fixtureFirstInode)
+				volume := image.open(t)
+				defer volume.Close()
+
+				entries, err := volume.ListDirectoryEntries(fixtureFirstInode)
+				assertDirectoryParseError(t, err, "directory_first_block_missing", 0)
+				if len(entries) != 10 {
+					t.Fatalf("got %d entries alongside the error, want the 10 in blocks 1 and 2", len(entries))
+				}
+
+				listing, err := volume.ListDirectoryEntriesWithOptions(fixtureFirstInode,
+					DirectoryScanOptions{BestEffort: true})
+				if err != nil {
+					t.Fatalf("a best-effort scan failed: %v", err)
+				}
+				if !hasAnomaly(listing.Anomalies, "directory_first_block_missing") {
+					t.Fatalf("a best-effort scan recorded no directory_first_block_missing: %+v", listing.Anomalies)
+				}
+			})
+
+			t.Run(name+"/block", func(t *testing.T) {
+				image := newFixtureImage(formatVersion, dirBlockLog)
+				image.addMappedDirectory(fixtureFirstInode, uint64(image.dirBlockSize), nil)
+				linkRoot(image, fixtureFirstInode)
+				volume := image.open(t)
+				defer volume.Close()
+
+				entries, err := volume.ListDirectoryEntries(fixtureFirstInode)
+				assertDirectoryParseError(t, err, "directory_first_block_missing", 0)
+				if len(entries) != 0 {
+					t.Fatalf("a directory with nothing mapped listed %d entries", len(entries))
+				}
+			})
+		}
+	}
+}
+
+// TestListDirectoryEntriesRejectsDataOutOfRange is the rest of XFS-5: written
+// data mapped where no directory block can be. di_size is one past the last
+// data block, and a directory maps nothing past its three 32 GiB spaces, so a
+// block in either place was put there by a damaged extent map. The scan reads
+// neither range, and lost whatever such a block held without a word.
+func TestListDirectoryEntriesRejectsDataOutOfRange(t *testing.T) {
+	cases := []struct {
+		name string
+		// misplaced is the directory-block index the stray block is mapped at,
+		// and sizeBlocks the directory's di_size in directory blocks.
+		misplaced  func(dirBlockSize uint64) uint64
+		sizeBlocks uint64
+		offset     func(dirBlockSize uint64) int64
+	}{
+		{
+			name:       "past di_size",
+			misplaced:  func(uint64) uint64 { return 2 },
+			sizeBlocks: 2,
+			offset:     func(dirBlockSize uint64) int64 { return int64(2 * dirBlockSize) },
+		},
+		{
+			name:       "past the directory spaces",
+			misplaced:  func(dirBlockSize uint64) uint64 { return dirSpaceEnd / dirBlockSize },
+			sizeBlocks: 1,
+			offset:     func(uint64) int64 { return int64(dirSpaceEnd) },
+		},
+	}
+
+	layouts := []struct{ formatVersion, dirBlockLog uint8 }{{5, 0}, {4, 1}}
+	for _, layout := range layouts {
+		for _, tc := range cases {
+			name := "v" + itoa(int(layout.formatVersion)) + "/dirblklog" + itoa(int(layout.dirBlockLog)) + "/" + tc.name
+			t.Run(name, func(t *testing.T) {
+				image := newFixtureImage(layout.formatVersion, layout.dirBlockLog)
+				dirBlockSize := uint64(image.dirBlockSize)
+				first := append(dotEntries(fixtureFirstInode, fixtureRootInode), namedEntries("a", 5, 100)...)
+				image.addMappedDirectory(fixtureFirstInode, tc.sizeBlocks*dirBlockSize, map[uint64][]byte{
+					0:                          image.buildDirectoryBlock(image.directoryDataMagic(), first),
+					tc.misplaced(dirBlockSize): image.buildDirectoryBlock(image.directoryDataMagic(), namedEntries("z", 5, 300)),
+				})
+				linkRoot(image, fixtureFirstInode)
+				volume := image.open(t)
+				defer volume.Close()
+
+				entries, err := volume.ListDirectoryEntries(fixtureFirstInode)
+				assertDirectoryParseError(t, err, "directory_data_out_of_range", tc.offset(dirBlockSize))
+				if len(entries) != 5 {
+					t.Fatalf("got %d entries alongside the error, want the 5 in block 0", len(entries))
+				}
+
+				listing, err := volume.ListDirectoryEntriesWithOptions(fixtureFirstInode,
+					DirectoryScanOptions{BestEffort: true})
+				if err != nil {
+					t.Fatalf("a best-effort scan failed: %v", err)
+				}
+				if !hasAnomaly(listing.Anomalies, "directory_data_out_of_range") {
+					t.Fatalf("a best-effort scan recorded no directory_data_out_of_range: %+v", listing.Anomalies)
+				}
+			})
+		}
+	}
+}
+
+// zeroExtentRecord zeroes the position'th extent record in an inode's data
+// fork. Records are kept in logical order, so position names a block.
+func zeroExtentRecord(image *fixtureImage, inodeNumber uint64, position int) {
+	forkOffset := inodeNumber*fixtureInodeSize + uint64(image.inodeHeaderSize())
+	image.writeAt(forkOffset+uint64(position)*extentRecordSize, make([]byte, extentRecordSize))
+}
+
+// TestListDirectoryEntriesRejectsLostMiddleBlock is XFS-6. XFS frees a data
+// block once it holds nothing, so a hole in the middle of a directory is
+// normal, and a block whose extent record was zeroed, or moved where no scan
+// reads, looks exactly like one. Only the hash index tells them apart, since
+// it names the block of every live entry. Taken for a freed block, the lost
+// block's entries vanished and the listing returned nil.
+func TestListDirectoryEntriesRejectsLostMiddleBlock(t *testing.T) {
+	damages := []struct {
+		name   string
+		damage func(image *fixtureImage, physicalBlock uint64)
+	}{
+		{"extent zeroed", func(image *fixtureImage, _ uint64) {
+			zeroExtentRecord(image, fixtureFirstInode, 1)
+		}},
+		{"extent moved into the leaf space", func(image *fixtureImage, physicalBlock uint64) {
+			// Two directory blocks past the leaf block, clear of its mapping.
+			blocksPerDirBlock := uint64(image.dirBlockSize) / uint64(image.blockSize)
+			record := encodeExtent((image.leafSpaceDirBlock()+2)*blocksPerDirBlock, physicalBlock,
+				uint32(blocksPerDirBlock), false)
+			forkOffset := fixtureFirstInode*fixtureInodeSize + uint64(image.inodeHeaderSize())
+			image.writeAt(forkOffset+extentRecordSize, record[:])
+		}},
+	}
+
+	for _, formatVersion := range []uint8{4, 5} {
+		for _, dirBlockLog := range []uint8{0, 1} {
+			for _, tc := range damages {
+				name := "v" + itoa(int(formatVersion)) + "/dirblklog" + itoa(int(dirBlockLog)) + "/" + tc.name
+				t.Run(name, func(t *testing.T) {
+					image := newFixtureImage(formatVersion, dirBlockLog)
+					dirBlockSize := uint64(image.dirBlockSize)
+					placed := image.addIndexedDirectory(fixtureFirstInode, 3*dirBlockSize, map[uint64][]fixtureEntry{
+						0: append(dotEntries(fixtureFirstInode, fixtureRootInode), namedEntries("a", 5, 100)...),
+						1: namedEntries("b", 5, 200),
+						2: namedEntries("c", 5, 300),
+					})
+					tc.damage(image, placed[1])
+					linkRoot(image, fixtureFirstInode)
+					volume := image.open(t)
+					defer volume.Close()
+
+					entries, err := volume.ListDirectoryEntries(fixtureFirstInode)
+					assertDirectoryParseError(t, err, "directory_indexed_block_missing", int64(dirBlockSize))
+					if len(entries) != 10 {
+						t.Fatalf("got %d entries alongside the error, want the 10 in blocks 0 and 2", len(entries))
+					}
+
+					listing, err := volume.ListDirectoryEntriesWithOptions(fixtureFirstInode,
+						DirectoryScanOptions{BestEffort: true})
+					if err != nil {
+						t.Fatalf("a best-effort scan failed: %v", err)
+					}
+					if !hasAnomaly(listing.Anomalies, "directory_indexed_block_missing") {
+						t.Fatalf("a best-effort scan recorded no directory_indexed_block_missing: %+v", listing.Anomalies)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestListDirectoryEntriesRejectsHoleWithoutIndex is the other side of XFS-6.
+// A directory whose first block is a data block rather than a block-format
+// block is in leaf or node format, so XFS keeps a hash index for it. When that
+// index cannot be read, a lost block cannot be told from a freed one, and a
+// listing with a hole in it is refused rather than vouched for.
+func TestListDirectoryEntriesRejectsHoleWithoutIndex(t *testing.T) {
+	image := newFixtureImage(5, 0)
+	dirBlockSize := uint64(image.dirBlockSize)
+	first := append(dotEntries(fixtureFirstInode, fixtureRootInode), namedEntries("a", 5, 100)...)
+	image.addMappedDirectory(fixtureFirstInode, 3*dirBlockSize, map[uint64][]byte{
+		0: image.buildDirectoryBlock(image.directoryDataMagic(), first),
+		2: image.buildDirectoryBlock(image.directoryDataMagic(), namedEntries("c", 5, 300)),
+	})
+	linkRoot(image, fixtureFirstInode)
+	volume := image.open(t)
+	defer volume.Close()
+
+	entries, err := volume.ListDirectoryEntries(fixtureFirstInode)
+	assertDirectoryParseError(t, err, "directory_hole_unverified", int64(dirBlockSize))
+	// Why the index could not be read travels with the refusal.
+	if !errors.Is(err, ErrUnsupportedDirFormat) {
+		t.Errorf("err = %v, want it to carry the index's own error", err)
+	}
+	if len(entries) != 10 {
+		t.Fatalf("got %d entries alongside the error, want the 10 in blocks 0 and 2", len(entries))
+	}
+
+	listing, err := volume.ListDirectoryEntriesWithOptions(fixtureFirstInode, DirectoryScanOptions{BestEffort: true})
+	if err != nil {
+		t.Fatalf("a best-effort scan failed: %v", err)
+	}
+	if !hasAnomaly(listing.Anomalies, "directory_hole_unverified") {
+		t.Fatalf("a best-effort scan recorded no directory_hole_unverified: %+v", listing.Anomalies)
+	}
+}
+
+// TestListDirectoryHolesAgainstNodeIndex checks a hole against a node-format
+// index, whose entries are spread over leaf blocks under a da node: a hole the
+// index agrees with lists quietly, and a lost block is refused.
+func TestListDirectoryHolesAgainstNodeIndex(t *testing.T) {
+	for _, lose := range []bool{false, true} {
+		name := "freed"
+		if lose {
+			name = "lost"
+		}
+		t.Run(name, func(t *testing.T) {
+			image := newFixtureImage(5, 0)
+			dirBlockSize := uint64(image.dirBlockSize)
+			blocksPerDirBlock := dirBlockSize / uint64(image.blockSize)
+
+			// Data at 0 and 2 with a hole at 1, a node and two leaves: five
+			// extents, as many as a v5 fixture inode's fork holds.
+			data := map[uint64][]fixtureEntry{
+				0: append(dotEntries(fixtureFirstInode, fixtureRootInode), namedEntries("a", 5, 100)...),
+				2: namedEntries("c", 5, 300),
+			}
+			index := image.leafIndexForBlocks(data)
+			half := len(index) / 2
+			leafSpace := image.leafSpaceDirBlock()
+			blocks := map[uint64][]byte{
+				leafSpace: image.buildDirectoryNodeBlock([]uint32{
+					uint32((leafSpace + 1) * blocksPerDirBlock),
+					uint32((leafSpace + 2) * blocksPerDirBlock),
+				}, 1),
+				leafSpace + 1: image.buildDirectoryLeafBlock(index[:half], true),
+				leafSpace + 2: image.buildDirectoryLeafBlock(index[half:], true),
+			}
+			for blockIndex, entries := range data {
+				blocks[blockIndex] = image.buildDirectoryBlock(image.directoryDataMagic(), entries)
+			}
+			image.addMappedDirectory(fixtureFirstInode, 3*dirBlockSize, blocks)
+			if lose {
+				zeroExtentRecord(image, fixtureFirstInode, 1)
+			}
+			linkRoot(image, fixtureFirstInode)
+			volume := image.open(t)
+			defer volume.Close()
+
+			listing, err := volume.ListDirectoryEntriesReport(fixtureFirstInode)
+			if !lose {
+				if err != nil {
+					t.Fatalf("a hole the node index agrees with was refused: %v", err)
+				}
+				if len(listing.Entries) != 10 || len(listing.Anomalies) != 0 {
+					t.Fatalf("got %d entries and anomalies %+v, want 10 and none",
+						len(listing.Entries), listing.Anomalies)
+				}
+				return
+			}
+			assertDirectoryParseError(t, err, "directory_indexed_block_missing", int64(2*dirBlockSize))
+			if len(listing.Entries) != 5 {
+				t.Fatalf("got %d entries alongside the error, want the 5 in block 0", len(listing.Entries))
+			}
+		})
 	}
 }
 

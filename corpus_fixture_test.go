@@ -384,6 +384,10 @@ func runCommittedFixture(t *testing.T, caseDir string) {
 		}
 	}
 
+	t.Run("StrictWalkAccountsForEveryPath", func(t *testing.T) {
+		checkFixtureWalkAccountsForEveryPath(t, volume, manifest)
+	})
+
 	if len(manifest.DeletedNames) > 0 {
 		checkFixtureDeletedEntries(t, volume, manifest)
 	}
@@ -392,6 +396,52 @@ func runCommittedFixture(t *testing.T, caseDir string) {
 
 	t.Logf("%d paths across %d directories verified against %s",
 		manifest.TotalPaths, manifest.TotalDirectories, manifest.Generator)
+}
+
+// checkFixtureWalkAccountsForEveryPath holds the walk contract against images
+// mkfs.xfs and the kernel built. A strict walk of a healthy volume must succeed
+// with no anomaly, and between the walk function and OnSkip every path the
+// oracle recorded must be accounted for: delivered once, or reported as a
+// further name of an inode already delivered. A revisit taken in silence would
+// leave the count short, which is how a hard link looked before OnSkip.
+//
+// It shares the image runCommittedFixture has already expanded, because
+// expanding an image costs more than walking it: as a test of its own, opening
+// every image again, it added two and a half minutes to a -race run.
+func checkFixtureWalkAccountsForEveryPath(t *testing.T, volume *Volume, manifest fixtureManifest) {
+	t.Helper()
+
+	delivered, revisits := 0, 0
+	var unexpected []string
+	anomalies, err := volume.WalkWithOptions(context.Background(), manifest.RootInode,
+		WalkOptions{
+			Strict: true,
+			OnSkip: func(path string, entry DirectoryEntry, reason SkipReason, cause error) error {
+				if reason == SkipRevisit {
+					revisits++
+					return nil
+				}
+				unexpected = append(unexpected, fmt.Sprintf("%s %d %s %v", path, entry.InodeNumber, reason, cause))
+				return nil
+			},
+		},
+		func(string, uint64, DirectoryEntry) error {
+			delivered++
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("a strict walk of a healthy image failed: %v", err)
+	}
+	if len(anomalies) != 0 || len(unexpected) != 0 {
+		t.Fatalf("a healthy image produced anomalies %+v and skips %q", anomalies, unexpected)
+	}
+
+	// The manifest counts the root among its paths; the walk does not
+	// deliver it.
+	if accounted := 1 + delivered + revisits; accounted != manifest.TotalPaths {
+		t.Fatalf("the walk accounted for %d paths (%d delivered, %d revisits), the manifest records %d",
+			accounted, delivered, revisits, manifest.TotalPaths)
+	}
 }
 
 // checkFixtureInodeAccounting checks that the walk accounts for every inode the

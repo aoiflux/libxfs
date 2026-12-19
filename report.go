@@ -26,7 +26,7 @@ const ReportSchemaVersion = 1
 // build metadata, because debug.ReadBuildInfo reports "(devel)" for the main
 // module - which is what libxfs is whenever its own tests or examples produce a
 // report, exactly the documents that most need to say where they came from.
-const Version = "v0.4.1"
+const Version = "v0.5.0"
 
 // VerificationMode defines how report generation handles verification failures.
 type VerificationMode string
@@ -654,7 +654,8 @@ func (v *Volume) discoverReportInodes(ctx context.Context, rootInode uint64, roo
 
 	var discovered []reportWalkItem
 
-	anomalies, _ := v.walkTree(ctx, rootInode, rootPath, options.MaxEntries, false,
+	walkOptions := WalkOptions{RootPath: rootPath, MaxEntries: options.MaxEntries}
+	anomalies, _ := v.walkTree(ctx, rootInode, walkOptions,
 		func(visit *walkVisit) error {
 			discovered = append(discovered, reportWalkItem{
 				inode:       visit.inode,

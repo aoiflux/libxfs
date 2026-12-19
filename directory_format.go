@@ -72,11 +72,14 @@ const maxAnomaliesPerDirectoryBlock = 64
 // Data blocks occupy space 0, leaf blocks space 1, free blocks space 2.
 // xfs_dir2_grow_inode only advances di_size for the data space, so di_size is
 // always one past the last data block and never reaches the leaf offset.
+// There are XFS_DIR2_MAX_SPACES = 3 spaces, so a directory maps nothing at or
+// past dirSpaceEnd.
 const (
 	dirSpaceSize       = uint64(1) << 35
 	dirDataSpaceOffset = 0 * dirSpaceSize
 	dirLeafSpaceOffset = 1 * dirSpaceSize
 	dirFreeSpaceOffset = 2 * dirSpaceSize
+	dirSpaceEnd        = 3 * dirSpaceSize
 )
 
 // Directory entry file types (XFS_DIR3_FT_*).

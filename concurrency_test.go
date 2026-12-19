@@ -1,6 +1,8 @@
 package libxfs
 
 import (
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -62,6 +64,54 @@ func TestConcurrentReadsAreSafe(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent read failed: %v", err)
+	}
+}
+
+// TestConcurrentWalksKeepTheirOwnSkips checks that OnSkip belongs to one walk.
+// Each walker reports the same damaged volume under its own root path, so a
+// skip delivered to the wrong callback, or kept on the Volume and handed to
+// the next walk, shows up as a path from another walker or as a count that
+// grows between iterations.
+func TestConcurrentWalksKeepTheirOwnSkips(t *testing.T) {
+	fixture := newSkipWalkFixture(t, 5, 0)
+	fixture.corruptDataDirMagic()
+	volume := fixture.image.open(t)
+	defer volume.Close()
+
+	const walkers = 8
+	const iterations = 20
+
+	var group sync.WaitGroup
+	errs := make(chan error, walkers)
+
+	for i := 0; i < walkers; i++ {
+		group.Add(1)
+		go func(walker int) {
+			defer group.Done()
+			root := fmt.Sprintf("/w%d", walker)
+			want := []string{
+				fmt.Sprintf("%s/datadir %d %s", root, skipWalkDataDir, SkipReadError),
+				fmt.Sprintf("%s/link.txt %d %s", root, skipWalkFile, SkipRevisit),
+			}
+			for j := 0; j < iterations; j++ {
+				recording := recordWalk(volume, WalkOptions{RootPath: root})
+				if recording.err != nil {
+					errs <- fmt.Errorf("walker %d: %w", walker, recording.err)
+					return
+				}
+				got := skipStrings(recording.skips)
+				if strings.Join(got, "\n") != strings.Join(want, "\n") {
+					errs <- fmt.Errorf("walker %d iteration %d saw skips %q, want %q", walker, j, got, want)
+					return
+				}
+			}
+		}(i)
+	}
+
+	group.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
 

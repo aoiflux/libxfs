@@ -2,6 +2,7 @@ package libxfs
 
 import (
 	"encoding/binary"
+	"sort"
 	"testing"
 )
 
@@ -301,6 +302,35 @@ func (f *fixtureImage) addBlockDirectory(inodeNumber uint64, blocks [][]byte) {
 	f.writeAt(forkOffset, extent[:])
 }
 
+// addMappedDirectory writes a directory whose blocks sit at chosen directory
+// block indexes, each at freshly allocated physical blocks and mapped by its
+// own extent. It returns the first physical block of each index.
+//
+// An index left out of blocks is mapped by nothing, which is what XFS leaves
+// when it frees a directory data block. addBlockDirectory cannot express that:
+// it maps every block it is given, so a block of zeros passed to it is a
+// mapped block that happens to hold zeros.
+func (f *fixtureImage) addMappedDirectory(inodeNumber uint64, size uint64, blocks map[uint64][]byte) map[uint64]uint64 {
+	blocksPerDirBlock := uint64(f.dirBlockSize) / uint64(f.blockSize)
+
+	indexes := make([]uint64, 0, len(blocks))
+	for index := range blocks {
+		indexes = append(indexes, index)
+	}
+	sort.Slice(indexes, func(i, j int) bool { return indexes[i] < indexes[j] })
+
+	placed := make(map[uint64]uint64, len(indexes))
+	forkOffset := f.writeInode(inodeNumber, FileTypeDirectory|0755, ForkTypeExtents, size, uint32(len(indexes)))
+	for position, index := range indexes {
+		start := f.allocateBlocks(blocksPerDirBlock)
+		f.writeAt(start*uint64(f.blockSize), blocks[index])
+		extent := encodeExtent(index*blocksPerDirBlock, start, uint32(blocksPerDirBlock), false)
+		f.writeAt(forkOffset+uint64(position)*uint64(len(extent)), extent[:])
+		placed[index] = start
+	}
+	return placed
+}
+
 // addBtreeDirectory writes a directory whose data fork is an extent b-tree
 // rather than an inline extent list.
 //
@@ -484,6 +514,54 @@ func (f *fixtureImage) addLeafDirectory(inodeNumber uint64, dataBlocks [][]byte,
 	f.writeAt(forkOffset+16, leafExtent[:])
 
 	return logicalNumbers
+}
+
+// leafSpaceDirBlock is the directory-block index at which the leaf space
+// begins, which is where addMappedDirectory places a block given that index.
+func (f *fixtureImage) leafSpaceDirBlock() uint64 {
+	return (uint64(1) << 35) / uint64(f.dirBlockSize)
+}
+
+// leafIndexForBlocks builds the hash index of data blocks holding entries at
+// the given directory-block indexes, laid out as buildDirectoryBlock lays them
+// out. Every name is indexed, "." and ".." included, as XFS indexes them, and
+// the result is in hash order.
+func (f *fixtureImage) leafIndexForBlocks(blocks map[uint64][]fixtureEntry) []fixtureLeafEntry {
+	headerSize := fixtureDir3DataHeaderSize
+	if f.formatVersion == 4 {
+		headerSize = fixtureDir2DataHeaderSize
+	}
+
+	var index []fixtureLeafEntry
+	for blockIndex, entries := range blocks {
+		offset := blockIndex*uint64(f.dirBlockSize) + uint64(headerSize)
+		for _, entry := range entries {
+			index = append(index, fixtureLeafEntry{hash: fixtureHashName(entry.name), address: uint32(offset / 8)})
+			offset += uint64(fixtureEntryLength(len(entry.name), f.hasFileType()))
+		}
+	}
+	sort.Slice(index, func(i, j int) bool {
+		if index[i].hash != index[j].hash {
+			return index[i].hash < index[j].hash
+		}
+		return index[i].address < index[j].address
+	})
+	return index
+}
+
+// addIndexedDirectory writes a leaf-format directory: data blocks holding
+// entries at chosen directory-block indexes, placed as addMappedDirectory
+// places them, and a leaf block at the start of the leaf space indexing every
+// name. An index left out of blocks is a hole, which the index agrees holds
+// nothing, as it does once XFS frees a data block. It returns the first
+// physical block of each index, the leaf block's included.
+func (f *fixtureImage) addIndexedDirectory(inodeNumber uint64, size uint64, blocks map[uint64][]fixtureEntry) map[uint64]uint64 {
+	built := make(map[uint64][]byte, len(blocks)+1)
+	for index, entries := range blocks {
+		built[index] = f.buildDirectoryBlock(f.directoryDataMagic(), entries)
+	}
+	built[f.leafSpaceDirBlock()] = f.buildDirectoryLeafBlock(f.leafIndexForBlocks(blocks), false)
+	return f.addMappedDirectory(inodeNumber, size, built)
 }
 
 // setAttributeExtentCount writes the attribute fork extent count at whichever

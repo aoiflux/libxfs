@@ -496,8 +496,10 @@ case_damaged() {
 	offset=$((sector * 512))
 
 	cp --sparse=always "$clean" "$damaged"
-	# A non-zero pattern: an all-zero block is a legitimately punched hole, and
-	# skipping it silently is correct behaviour rather than damage.
+	# A non-zero pattern, so the block reads as an unrecognised one. Zeros would
+	# test a different path: a mapped block of zeros is refused as damage in its
+	# own right, which the in-memory fixtures already cover, while a punched
+	# hole is unmapped and skipped as normal.
 	repeat_byte 'Z' "$(xfs_db -r -c "sb 0" -c "p blocksize" "$clean" | awk '{print $3}')" \
 		| dd of="$damaged" bs=1 seek="$offset" conv=notrunc status=none
 

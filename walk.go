@@ -23,6 +23,57 @@ import (
 // It is the only error a [WalkFunc] can return without ending the walk.
 var ErrSkipDirectory = errors.New("libxfs: skip directory")
 
+// SkipReason names why a walk left an entry, or a directory's children, out.
+// It is passed to WalkOptions.OnSkip.
+//
+// The names and values match libfat and libxfat where the meaning is shared,
+// so a consumer walking several filesystems maps them once. libxfs never
+// delivers part of a directory, so it has no counterpart to libxfat's
+// SkipPartialRead.
+type SkipReason string
+
+const (
+	// SkipInodeUnreadable: the entry's inode would not open. The entry is not
+	// passed to the walk function, and if it is a directory nothing below it
+	// is discovered, so its children get no calls of their own. err is the
+	// error OpenInode returned. Recorded as WalkAnomalyInodeOpenFailed.
+	SkipInodeUnreadable SkipReason = "inode-unreadable"
+
+	// SkipReadError: the directory was passed to the walk function (unless it
+	// is the walk root, which never is), but its listing failed or was
+	// incomplete, so none of its children are passed - not even those read
+	// from intact blocks, because part of a directory reads as the deletion of
+	// the rest. err is the listing error. Recorded as
+	// WalkAnomalyDirectoryListFailed.
+	SkipReadError SkipReason = "read-error"
+
+	// SkipRevisit: the entry names an inode the walk already reached under an
+	// earlier path, so it is not passed again. What happened to the inode
+	// there stands for this name too: it was delivered, with its subtree if it
+	// is a directory, or it was reported under that path with its own reason.
+	// A valid volume produces this for every further name of a hard-linked
+	// file. For a directory it means a cycle or a cross-link, which a valid
+	// volume cannot produce. err is nil, no anomaly is recorded, and Strict
+	// does not refuse it.
+	SkipRevisit SkipReason = "revisit"
+
+	// SkipEntryLimit: the walk stopped at WalkOptions.MaxEntries. path and
+	// entry are the first entry not visited; every entry still pending is left
+	// out with it and is not reported separately. err is nil. Recorded as
+	// WalkAnomalyMaxEntriesReached. Strict does not refuse it, because the
+	// caller asked for the cap.
+	SkipEntryLimit SkipReason = "entry-limit"
+)
+
+// Anomaly codes a walk records in the slice WalkWithOptions returns. A Report
+// carries the same codes, because its inode discovery is the same traversal.
+// They are part of the report schema: their values do not change.
+const (
+	WalkAnomalyInodeOpenFailed     = "INODE_OPEN_FAILED"
+	WalkAnomalyDirectoryListFailed = "DIRECTORY_LIST_FAILED"
+	WalkAnomalyMaxEntriesReached   = "MAX_ENTRIES_REACHED"
+)
+
 // WalkFunc is called once for each entry a walk discovers.
 //
 // path is the entry's full path from the walk root. parentInode is the
@@ -55,14 +106,43 @@ type WalkOptions struct {
 	MaxEntries int
 
 	// Strict ends the walk with an error at the first inode that cannot be
-	// opened or directory that cannot be listed, instead of recording an
-	// anomaly and carrying on.
+	// opened or directory that cannot be listed in full, instead of recording
+	// an anomaly and carrying on. It is this library's StopOnReadError.
+	//
+	// With it set, a walk either delivers every entry reachable from its root
+	// or returns an error naming the path it could not read. The one early
+	// stop that still returns nil is MaxEntries, which the caller asked for.
 	//
 	// Leave it false to recover as much of a damaged image as possible. Set it
 	// when a missing subtree would be read as evidence of absence — comparing
 	// two captures, for instance, where an unreadable directory would otherwise
 	// look like every file under it had been deleted.
 	Strict bool
+
+	// OnSkip, when set, is called once for every omission: an entry left out,
+	// and every directory whose children were left out, with a SkipReason and,
+	// where a read failed, that error as a value. See SkipReason for what each
+	// reason delivers and omits.
+	//
+	// path is where the omission sits. entry identifies it: InodeNumber is
+	// always set, the walk root's included; Name and FileType come from the
+	// directory entry that named it and are empty for the root; Generation is
+	// set only for SkipReadError, the one reason whose inode was opened.
+	//
+	// Every reason but SkipRevisit also appears once in the returned
+	// anomalies. Revisits are not anomalies, since a valid volume produces
+	// them; they are reported so that a caller can account for every name.
+	//
+	// Under Strict, an unreadable inode or directory ends the walk and OnSkip
+	// is not called for it, because nothing was skipped. SkipRevisit and
+	// SkipEntryLimit are still reported. A subtree pruned by ErrSkipDirectory
+	// is the caller's choice and is not reported.
+	//
+	// Returning nil continues the walk. Any other error, ErrSkipDirectory
+	// included, stops it and is returned unchanged. The callback belongs to
+	// this walk alone: nothing is kept on the Volume, so concurrent walks
+	// never see each other's skips.
+	OnSkip func(path string, entry DirectoryEntry, reason SkipReason, err error) error
 }
 
 // Walk visits every entry reachable from rootInode, depth first, in a
@@ -70,8 +150,9 @@ type WalkOptions struct {
 //
 // The root itself is not visited: the caller already has it. Siblings are
 // visited in name order, and an inode reachable by more than one path is
-// visited once, under whichever path the walk reached first. Two walks of the
-// same image therefore produce the same sequence, which is what lets one
+// visited once, under whichever path the walk reached first;
+// [WalkOptions.OnSkip] reports the other paths as [SkipRevisit]. Two walks of
+// the same image therefore produce the same sequence, which is what lets one
 // capture be compared against another.
 //
 // Unreadable inodes and directories are skipped rather than fatal; use
@@ -104,12 +185,11 @@ func (v *Volume) WalkWithOptions(ctx context.Context, rootInode uint64, options 
 		return nil, fmt.Errorf("%w: walk function is nil", ErrInvalidPath)
 	}
 
-	rootPath := options.RootPath
-	if rootPath == "" {
-		rootPath = "/"
+	if options.RootPath == "" {
+		options.RootPath = "/"
 	}
 
-	return v.walkTree(ctx, rootInode, rootPath, options.MaxEntries, options.Strict,
+	return v.walkTree(ctx, rootInode, options,
 		func(visit *walkVisit) error {
 			if visit.isRoot {
 				return nil
@@ -138,17 +218,30 @@ type walkVisit struct {
 //
 // visit is called for the root and then for every entry. Returning
 // [ErrSkipDirectory] prunes that subtree; any other error stops the walk.
-func (v *Volume) walkTree(ctx context.Context, rootInode uint64, rootPath string,
-	maxEntries int, strict bool, visit func(*walkVisit) error) ([]ReportAnomaly, error) {
+// options.RootPath is used as given, so callers resolve its default.
+func (v *Volume) walkTree(ctx context.Context, rootInode uint64, options WalkOptions,
+	visit func(*walkVisit) error) ([]ReportAnomaly, error) {
 
 	var anomalies []ReportAnomaly
+	maxEntries, strict := options.MaxEntries, options.Strict
+
+	// skip reports one omission to OnSkip: item is what was left out, or the
+	// directory whose children were.
+	skip := func(item walkVisit, reason SkipReason, err error) error {
+		if options.OnSkip == nil {
+			return nil
+		}
+		entry := item.entry
+		entry.InodeNumber = item.inode
+		return options.OnSkip(item.path, entry, reason, err)
+	}
 
 	// An explicit stack rather than recursion: a crafted image can nest
 	// directories as deeply as it likes, and the visited set below is the only
 	// thing that has to grow with the tree.
 	stack := []walkVisit{{
 		inode:       rootInode,
-		path:        rootPath,
+		path:        options.RootPath,
 		parentInode: rootInode,
 		isRoot:      true,
 	}}
@@ -161,10 +254,12 @@ func (v *Volume) walkTree(ctx context.Context, rootInode uint64, rootPath string
 		}
 		if maxEntries > 0 && count >= maxEntries {
 			anomalies = append(anomalies, ReportAnomaly{
-				Code: "MAX_ENTRIES_REACHED", Severity: SeverityLow,
+				Code: WalkAnomalyMaxEntriesReached, Severity: SeverityLow,
 				Message: fmt.Sprintf("report entry cap reached (%d)", maxEntries),
 			})
-			break
+			// The entry on top is the one the walk would have taken next;
+			// everything under it is left out with it.
+			return anomalies, skip(stack[len(stack)-1], SkipEntryLimit, nil)
 		}
 
 		item := stack[len(stack)-1]
@@ -173,19 +268,25 @@ func (v *Volume) walkTree(ctx context.Context, rootInode uint64, rootPath string
 		// Keyed on inode number, so a file with two names is visited once. It
 		// is also what stops a directory loop from running forever.
 		if visited[item.inode] {
+			if err := skip(item, SkipRevisit, nil); err != nil {
+				return anomalies, err
+			}
 			continue
 		}
 		visited[item.inode] = true
 
-		inode, err := v.OpenInode(item.inode)
-		if err != nil {
+		inode, openErr := v.OpenInode(item.inode)
+		if openErr != nil {
 			anomaly := ReportAnomaly{
-				Code: "INODE_OPEN_FAILED", Severity: SeverityMedium,
-				Message: err.Error(), Path: item.path, Inode: item.inode,
+				Code: WalkAnomalyInodeOpenFailed, Severity: SeverityMedium,
+				Message: openErr.Error(), Path: item.path, Inode: item.inode,
 			}
 			anomalies = append(anomalies, anomaly)
 			if strict {
-				return anomalies, fmt.Errorf("%s: %w", item.path, err)
+				return anomalies, fmt.Errorf("%s: %w", item.path, openErr)
+			}
+			if err := skip(item, SkipInodeUnreadable, openErr); err != nil {
+				return anomalies, err
 			}
 			continue
 		}
@@ -214,12 +315,15 @@ func (v *Volume) walkTree(ctx context.Context, rootInode uint64, rootPath string
 		entries, listErr := v.ListDirectoryEntries(item.inode)
 		if listErr != nil {
 			anomaly := ReportAnomaly{
-				Code: "DIRECTORY_LIST_FAILED", Severity: SeverityMedium,
+				Code: WalkAnomalyDirectoryListFailed, Severity: SeverityMedium,
 				Message: listErr.Error(), Path: item.path, Inode: item.inode,
 			}
 			anomalies = append(anomalies, anomaly)
 			if strict {
 				return anomalies, fmt.Errorf("%s: %w", item.path, listErr)
+			}
+			if err := skip(item, SkipReadError, listErr); err != nil {
+				return anomalies, err
 			}
 			continue
 		}

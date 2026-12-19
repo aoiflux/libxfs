@@ -129,6 +129,17 @@ func (v *Volume) GetRootInode() (*Inode, error) {
 	return v.OpenInode(v.sb.RootDirectoryInodeNumber)
 }
 
+// OpenInode reads an inode by number.
+//
+// Its error tells apart the states a caller needs when a walk left an inode
+// out and the caller has to know why:
+//
+//   - nil: the inode is allocated and was read.
+//   - [ErrInodeNotFound]: the inode is not allocated. The inode B+tree marks
+//     it free, or no allocated inode chunk covers it.
+//   - [ErrInvalidInodeNumber]: the number names no inode this volume can hold.
+//   - anything else: whether the inode is allocated, or what it holds, could
+//     not be read - a damaged inode B+tree, an I/O error, a corrupt inode.
 func (v *Volume) OpenInode(inodeNumber uint64) (*Inode, error) {
 	if v.IsClosed() {
 		return nil, ErrVolumeClosed
@@ -323,9 +334,12 @@ func (v *Volume) readFromExtents(extents []Extent, totalSize uint64, p []byte, o
 		if extent == nil {
 			// Treat unlisted range as sparse/hole.
 			holeBytes := uint64(remaining - written)
-			if nextLogical > logicalBlock {
-				gapBlocks := nextLogical - logicalBlock
-				gapBytes := gapBlocks*uint64(v.ioh.blockSize) - inBlockOffset
+			// A gap too long to measure in bytes is longer than any read, so
+			// it cannot shorten this one. Multiplying it out anyway wrapped:
+			// an extent 2^52 blocks on, one flipped bit in an extent record,
+			// gave a gap of zero bytes, and the loop never advanced.
+			if nextLogical > logicalBlock && nextLogical-logicalBlock <= math.MaxUint64/uint64(v.ioh.blockSize) {
+				gapBytes := (nextLogical-logicalBlock)*uint64(v.ioh.blockSize) - inBlockOffset
 				if gapBytes < holeBytes {
 					holeBytes = gapBytes
 				}

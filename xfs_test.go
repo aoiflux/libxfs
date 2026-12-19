@@ -1,11 +1,14 @@
 package libxfs
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"testing"
+	"time"
 )
 
 func encodeExtent(logicalBlockNumber uint64, physicalBlockNumber uint64, numberOfBlocks uint32, sparse bool) [16]byte {
@@ -362,6 +365,54 @@ func TestReadInodeDataFromExtentsWithZeroReportedCount(t *testing.T) {
 	}
 	if string(buf) != "helloXFS" {
 		t.Fatalf("ReadInodeData data=%q want=%q", string(buf), "helloXFS")
+	}
+}
+
+// TestReadInodeDataTerminatesOnAFarExtent is XFS-4. A read that starts in a
+// hole sized the hole by multiplying its length in blocks by the block size.
+// An extent 2^52 blocks on, which one flipped bit in an extent record's 54-bit
+// start offset produces, made that product 2^64, which wraps to zero: the read
+// advanced by nothing and never returned. Every read of file data or directory
+// blocks goes through that loop, so listings, walks and reports hung with it.
+// Found by FuzzWalkSkipsAgreeWithStrict.
+func TestReadInodeDataTerminatesOnAFarExtent(t *testing.T) {
+	const deadline = 20 * time.Second
+
+	// Each distance is a multiple of 2^64 / fixtureBlockSize, which are the
+	// gaps whose length in bytes wraps to exactly zero.
+	for _, distance := range []uint64{1 << 52, 1 << 53, 3 << 52} {
+		t.Run(fmt.Sprintf("%#x", distance), func(t *testing.T) {
+			image := newFixtureImage(5, 0)
+			image.addExtentFile(fixtureFirstInode, fixtureBlockSize, []fixtureExtent{
+				{logicalBlock: distance, physicalBlock: 40, blockCount: 1},
+			})
+			volume := image.open(t)
+			defer volume.Close()
+
+			type readResult struct {
+				data []byte
+				n    int
+				err  error
+			}
+			done := make(chan readResult, 1)
+			go func() {
+				buf := make([]byte, fixtureBlockSize)
+				n, err := volume.ReadInodeData(fixtureFirstInode, buf, 0)
+				done <- readResult{data: buf, n: n, err: err}
+			}()
+
+			select {
+			case got := <-done:
+				if got.err != nil || got.n != fixtureBlockSize {
+					t.Fatalf("ReadInodeData = %d, %v; want the whole block and no error", got.n, got.err)
+				}
+				if !bytes.Equal(got.data, make([]byte, fixtureBlockSize)) {
+					t.Fatal("the hole before the extent did not read as zeros")
+				}
+			case <-time.After(deadline):
+				t.Fatalf("ReadInodeData had not returned after %v", deadline)
+			}
+		})
 	}
 }
 

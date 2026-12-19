@@ -130,6 +130,8 @@ Directory and file reads:
 - `(*Volume).Walk(ctx context.Context, rootInode uint64, fn WalkFunc) error`
 - `(*Volume).WalkRoot(ctx context.Context, fn WalkFunc) error`
 - `(*Volume).WalkWithOptions(ctx context.Context, rootInode uint64, options WalkOptions, fn WalkFunc) ([]ReportAnomaly, error)`
+- `WalkOptions.Strict`, `WalkOptions.OnSkip func(path string, entry DirectoryEntry, reason SkipReason, err error) error`,
+  the `Skip*` reasons and the `WalkAnomaly*` codes (see [Walk guarantees](#walk-guarantees))
 - `(*Volume).OpenInodeReader(inodeNumber uint64) (io.ReaderAt, error)`
 - `(*Volume).OpenInodeReaderByPath(path string) (io.ReaderAt, error)`
 - `(*Volume).ListDirectoryEntries(inodeNumber uint64) ([]DirectoryEntry, error)`
@@ -313,6 +315,66 @@ The log is read, never replayed. An unmount record in the log is also direct
 evidence that the image was captured after a clean unmount rather than from a
 running or crashed system.
 
+## Walk guarantees
+
+A walk that steps over part of a volume and still returns nil is worse than one
+that fails: compared with another capture, the missing part reads as deleted.
+`WalkWithOptions` offers two guarantees against that. (`Walk` and `WalkRoot`
+discard the anomalies, so use `WalkWithOptions` whenever completeness matters.)
+
+**Strict.** With `WalkOptions.Strict` set, a walk either delivers every entry
+reachable from its root or returns an error naming the path it could not read.
+The one early stop that still returns nil is `MaxEntries`, which the caller
+asked for.
+
+**OnSkip.** Without `Strict`, a walk carries on past what it cannot read.
+`WalkOptions.OnSkip` is then called once for every omission, with the path, the
+entry (`InodeNumber` is always set, the root's included), a `SkipReason` and,
+where a read failed, the error itself:
+
+| Reason | Entry delivered? | Children delivered? | `err` | Anomaly code | Refused by `Strict`? |
+| --- | --- | --- | --- | --- | --- |
+| `SkipInodeUnreadable` | no | no: never discovered | the `OpenInode` error | `INODE_OPEN_FAILED` | yes |
+| `SkipReadError` | yes (the walk root never is) | none, not even those from intact blocks | the listing error | `DIRECTORY_LIST_FAILED` | yes |
+| `SkipRevisit` | as under its first path | as under its first path | nil | none | no |
+| `SkipEntryLimit` | no, nor anything after it | no | nil | `MAX_ENTRIES_REACHED` | no |
+
+```go
+root := vol.Superblock().RootDirectoryInodeNumber
+anomalies, err := vol.WalkWithOptions(ctx, root, libxfs.WalkOptions{
+    OnSkip: func(path string, entry libxfs.DirectoryEntry, reason libxfs.SkipReason, err error) error {
+        if reason == libxfs.SkipRevisit {
+            return nil // a further name of a hard-linked file
+        }
+        log.Printf("left out %s (inode %d): %s: %v", path, entry.InodeNumber, reason, err)
+        return nil // carry on; any error stops the walk and is returned unchanged
+    },
+}, func(path string, parentInode uint64, entry libxfs.DirectoryEntry) error {
+    return nil
+})
+// err is nil unless a callback or ctx stopped the walk; anomalies is empty
+// only if nothing but revisits was left out.
+```
+
+- **A revisit is not an anomaly.** A valid volume produces one for every
+  further name of a hard-linked file. It is reported so that a caller can
+  account for every name. Every other reason also appears once in the returned
+  anomalies, whose codes are exported as `WalkAnomalyInodeOpenFailed`,
+  `WalkAnomalyDirectoryListFailed` and `WalkAnomalyMaxEntriesReached`.
+- **A directory is never delivered in part.** Delivering the children read from
+  intact blocks would make the rest look deleted, so a failed listing delivers
+  none of them and says so once.
+- **A listing fails whenever it cannot be shown whole**: a block that will not
+  read or parse, and also an extent map that has lost or misplaced a block,
+  which reads like a freed one. [Damaged directories](#damaged-directories)
+  lists the cases.
+- **The callback belongs to its walk.** Nothing is kept on the `Volume`, so
+  concurrent walks never see each other's skips.
+- **To learn afterwards what became of an inode left out**, `OpenInode` returns
+  nil when it is allocated, `ErrInodeNotFound` when it is not,
+  `ErrInvalidInodeNumber` when the number names no inode the volume can hold,
+  and any other error when it cannot be read.
+
 ## Completeness
 
 A directory walk answers "what can be reached from the root", which is not the
@@ -443,6 +505,24 @@ walk.
 
 `BestEffort` additionally resynchronises *within* a damaged block, recovering
 entries either side of the damage instead of stopping at the first bad framing.
+
+A hole is not damage. XFS punches freed data blocks out of a directory, and an
+unmapped block reads as zeros, so the scan passes over it quietly, once the
+directory's hash index agrees that no entry lives there. A block whose extent
+record was lost looks exactly like a hole, and the index, which names the
+block of every live entry, is what tells them apart. A hole where the index
+names entries is `directory_indexed_block_missing`; a hole in a directory whose
+index cannot be read is `directory_hole_unverified`. A directory with no hole
+never reads its index.
+
+Every other kind of damage to the extent map fails the listing the same way:
+
+| Code | What it means |
+|---|---|
+| `directory_block_zeroed` | A block mapped to disk holds only zeros. Every directory block starts with a magic number, so it was never one that was written, and whatever entries it held are gone. |
+| `directory_first_block_missing` | Nothing maps block 0, which holds `.` and `..` and is never freed. |
+| `directory_data_out_of_range` | Data is mapped past `di_size` in the data space, or past the three 32 GiB spaces a directory uses. |
+| `directory_data_beyond_volume` | Data is mapped past the end of the volume. |
 
 Because entries are returned with the error, check both:
 

@@ -295,6 +295,51 @@ func TestInodeChunkRecordConsistencyIsChecked(t *testing.T) {
 
 // -- enumeration -------------------------------------------------------------
 
+// TestOpenInodeTellsInUseFreeAndUnreadableApart pins the states OpenInode
+// documents, which a caller comparing two captures relies on when a walk left
+// an inode out and it has to ask why: in use, not allocated, not a number this
+// volume can hold, and unreadable are different answers, and the last must
+// never pass for any of the others.
+func TestOpenInodeTellsInUseFreeAndUnreadableApart(t *testing.T) {
+	const (
+		inUse      = fixtureFirstInode
+		free       = fixtureFirstInode + 1
+		unreadable = fixtureFirstInode + 2
+		// Inodes are numbered past the one chunk the b-tree describes.
+		uncovered = fixtureInodesPerChunk + 1
+	)
+
+	image := newFixtureImage(5, 0)
+	image.addShortFormDirectory(fixtureRootInode, fixtureRootInode, nil)
+	for _, inode := range []uint64{inUse, free, unreadable} {
+		image.writeInode(inode, FileTypeRegularFile|0644, ForkTypeExtents, 0, 0)
+	}
+	image.setInodeBtreeRecords([][fixtureInobtRecordSize]byte{
+		classicInobtRecord(0, 1, uint64(1)<<free),
+	})
+	image.writeAt(unreadable*fixtureInodeSize, []byte("XX"))
+
+	volume := image.open(t)
+	defer volume.Close()
+
+	if _, err := volume.OpenInode(inUse); err != nil {
+		t.Errorf("in-use inode: err = %v, want nil", err)
+	}
+	for _, inode := range []uint64{free, uncovered} {
+		if _, err := volume.OpenInode(inode); !errors.Is(err, ErrInodeNotFound) {
+			t.Errorf("inode %d: err = %v, want ErrInodeNotFound", inode, err)
+		}
+	}
+	// The fixture has one allocation group, so this names none.
+	if _, err := volume.OpenInode(uint64(1) << 40); !errors.Is(err, ErrInvalidInodeNumber) {
+		t.Errorf("inode outside every allocation group: err = %v, want ErrInvalidInodeNumber", err)
+	}
+	_, err := volume.OpenInode(unreadable)
+	if err == nil || errors.Is(err, ErrInodeNotFound) || !errors.Is(err, ErrInvalidInode) {
+		t.Errorf("unreadable inode: err = %v, want ErrInvalidInode and not ErrInodeNotFound", err)
+	}
+}
+
 // TestEnumerateAllocatedInodesReadsTheBtree checks the basic contract on the
 // default fixture, whose single record marks all 64 inodes of one chunk in use.
 func TestEnumerateAllocatedInodesReadsTheBtree(t *testing.T) {

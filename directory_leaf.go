@@ -241,88 +241,118 @@ func parseDirectoryNodeBlock(block []byte) (level uint16, children []uint32, err
 }
 
 // collectDirectoryLeafEntries gathers the whole hash index for a directory.
+func (v *Volume) collectDirectoryLeafEntries(inode *Inode) ([]directoryLeafEntry, error) {
+	var entries []directoryLeafEntry
+	err := v.forEachDirectoryLeafEntry(inode, maxDirectoryLeafBlocks, func(entry directoryLeafEntry) error {
+		entries = append(entries, entry)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+// forEachDirectoryLeafEntry passes every entry of a directory's hash index to
+// visit, reading at most maxLeafBlocks blocks below the index root. An error
+// from visit ends the walk and is returned.
 //
 // The leaf space either holds a single leaf block (leaf format) or a da node
-// tree whose leaves are leafn blocks (node format).
-func (v *Volume) collectDirectoryLeafEntries(inode *Inode) ([]directoryLeafEntry, error) {
+// tree whose leaves are leafn blocks (node format). The tree is walked breadth
+// first with node blocks queued by number, each at most once, so that what a
+// damaged tree costs is bounded by maxLeafBlocks however its nodes point.
+func (v *Volume) forEachDirectoryLeafEntry(inode *Inode, maxLeafBlocks uint64, visit func(directoryLeafEntry) error) error {
 	blockSize := uint64(v.ioh.blockSize)
 	if blockSize == 0 {
-		return nil, wrapParseError(0, "block_size", ErrInvalidSuperblock)
+		return wrapParseError(0, "block_size", ErrInvalidSuperblock)
 	}
 
 	// Short-form and single-block directories have no leaf space. Detecting
 	// that from the extent map costs nothing and keeps the indexless case,
 	// which is the overwhelming majority, off the slower path entirely.
 	if extent, _ := findExtentForBlock(inode.DataExtents, dirLeafSpaceOffset/blockSize); extent == nil {
-		return nil, fmt.Errorf("%w: directory has no hash index", ErrUnsupportedDirFormat)
+		return fmt.Errorf("%w: directory has no hash index", ErrUnsupportedDirFormat)
 	}
 
 	directoryBlockSize, err := v.validateDirectoryBlockSize()
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	root, err := v.readDirectoryLogicalBlock(inode, dirLeafSpaceOffset, directoryBlockSize)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	magic, _ := readUint16BE(root, daBlockInfoMagicOffset)
 	switch magic {
 	case dirLeaf1MagicV4, dirLeaf1MagicV5, dirLeafNMagicV4, dirLeafNMagicV5:
-		return parseDirectoryLeafBlock(root)
+		return visitDirectoryLeafBlock(root, visit)
 	case daNodeMagicV4, daNodeMagicV5:
 	default:
-		return nil, fmt.Errorf("%w: unexpected block at the directory leaf offset (magic 0x%04x)",
+		return fmt.Errorf("%w: unexpected block at the directory leaf offset (magic 0x%04x)",
 			ErrUnsupportedDirFormat, magic)
 	}
 
-	// Node format: descend to every leaf, breadth first.
-	var entries []directoryLeafEntry
-	pending := [][]byte{root}
+	var pending []uint32
 	visited := map[uint32]bool{}
-	blocksRead := 0
-
-	for len(pending) > 0 {
-		block := pending[0]
-		pending = pending[1:]
-
-		_, children, err := parseDirectoryNodeBlock(block)
+	enqueue := func(node []byte) error {
+		_, children, err := parseDirectoryNodeBlock(node)
 		if err != nil {
-			return nil, err
+			return err
 		}
-
 		for _, child := range children {
 			if visited[child] {
 				continue
 			}
 			visited[child] = true
-
-			blocksRead++
-			if blocksRead > maxDirectoryLeafBlocks {
-				return nil, fmt.Errorf("%w: directory hash index exceeds %d blocks",
-					ErrUnsupportedDirFormat, maxDirectoryLeafBlocks)
+			if uint64(len(visited)) > maxLeafBlocks {
+				return fmt.Errorf("%w: directory hash index exceeds %d blocks",
+					ErrUnsupportedDirFormat, maxLeafBlocks)
 			}
+			pending = append(pending, child)
+		}
+		return nil
+	}
 
-			childBlock, err := v.readDirectoryLogicalBlock(inode, uint64(child)*blockSize, directoryBlockSize)
-			if err != nil {
-				return nil, err
-			}
+	if err := enqueue(root); err != nil {
+		return err
+	}
+	for len(pending) > 0 {
+		child := pending[0]
+		pending = pending[1:]
 
-			childMagic, _ := readUint16BE(childBlock, daBlockInfoMagicOffset)
-			switch childMagic {
-			case daNodeMagicV4, daNodeMagicV5:
-				pending = append(pending, childBlock)
-			default:
-				leafEntries, err := parseDirectoryLeafBlock(childBlock)
-				if err != nil {
-					return nil, err
-				}
-				entries = append(entries, leafEntries...)
-			}
+		block, err := v.readDirectoryLogicalBlock(inode, uint64(child)*blockSize, directoryBlockSize)
+		if err != nil {
+			return err
+		}
+
+		childMagic, _ := readUint16BE(block, daBlockInfoMagicOffset)
+		switch childMagic {
+		case daNodeMagicV4, daNodeMagicV5:
+			err = enqueue(block)
+		default:
+			err = visitDirectoryLeafBlock(block, visit)
+		}
+		if err != nil {
+			return err
 		}
 	}
-	return entries, nil
+	return nil
+}
+
+// visitDirectoryLeafBlock passes each entry of one leaf block to visit.
+func visitDirectoryLeafBlock(block []byte, visit func(directoryLeafEntry) error) error {
+	entries, err := parseDirectoryLeafBlock(block)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := visit(entry); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // directoryAddressToOffset converts an xfs_dir2_dataptr_t into a byte offset

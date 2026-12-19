@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 )
 
 // Default safety caps applied when DirectoryScanOptions leaves them unset.
@@ -327,10 +328,29 @@ func (v *Volume) scanDirectory(inodeNumber uint64, options DirectoryScanOptions)
 // [0, di_size) in directory-block steps enumerates every entry regardless of
 // whether the directory is in block, leaf, node or btree format. Leaf and
 // node blocks live above the boundary and are never visited here.
+//
+// That holds only while the extent map puts data blocks where XFS does, so a
+// map that does not - data past di_size or past every directory space, no
+// first block, or a hole where the hash index names entries - is refused
+// rather than scanned as if it were whole.
 func (v *Volume) scanBlockDirectory(inode *Inode, listing DirectoryListing, options DirectoryScanOptions) (DirectoryListing, error) {
 	directoryBlockSize, err := v.validateDirectoryBlockSize()
 	if err != nil {
 		return listing, err
+	}
+
+	// firstError holds the first failure met while scanning.
+	//
+	// A directory is a sequence of independently framed blocks, so damage to
+	// one says nothing about the others. Returning at the first failure throws
+	// away every entry in every later block, which on a recursive walk silently
+	// discards the whole subtree. Instead every block is attempted, and the
+	// original error is returned at the end alongside everything recovered.
+	var firstError error
+	recordError := func(err error) {
+		if firstError == nil {
+			firstError = err
+		}
 	}
 
 	total := inode.Size
@@ -352,7 +372,36 @@ func (v *Volume) scanBlockDirectory(inode *Inode, listing DirectoryListing, opti
 			Message: fmt.Sprintf("directory size %d exceeds the %d byte volume capacity; truncating the walk",
 				inode.Size, capacity),
 		})
+		// The clamp loses nothing on a valid volume: XFS allocates directory
+		// data blocks at the lowest free logical block, so a directory's data
+		// cannot outgrow the volume. A block mapped past it comes from a
+		// damaged extent map, and the kernel, which follows the map rather
+		// than the size, would list its entries. This scan never reads them.
+		if v.mapsWrittenData(inode, capacity, total) {
+			listing.Anomalies = append(listing.Anomalies, ReportAnomaly{
+				Code:     "directory_data_beyond_volume",
+				Severity: "error",
+				Inode:    listing.InodeNumber,
+				Message: fmt.Sprintf("directory data is mapped past the %d byte volume capacity and is not read",
+					capacity),
+			})
+			if !options.BestEffort {
+				recordError(wrapParseError(int64(capacity), "directory_data_beyond_volume", ErrInvalidInode))
+			}
+		}
 		total = capacity
+	}
+	if offset, found := v.strayDirectoryData(inode, directoryBlockSize); found {
+		listing.Anomalies = append(listing.Anomalies, ReportAnomaly{
+			Code:     "directory_data_out_of_range",
+			Severity: "error",
+			Inode:    listing.InodeNumber,
+			Message: fmt.Sprintf("directory data is mapped at or past byte %d, where no directory block can be, and is not read",
+				offset),
+		})
+		if !options.BestEffort {
+			recordError(wrapParseError(int64(offset), "directory_data_out_of_range", ErrInvalidInode))
+		}
 	}
 	if total == 0 {
 		if !options.BestEffort {
@@ -393,19 +442,12 @@ func (v *Volume) scanBlockDirectory(inode *Inode, listing DirectoryListing, opti
 	maxEntries := options.maxEntries()
 	collected := 0
 
-	// firstError holds the first failure met while walking the blocks.
-	//
-	// A directory is a sequence of independently framed blocks, so damage to
-	// one says nothing about the others. Returning at the first failure throws
-	// away every entry in every later block, which on a recursive walk silently
-	// discards the whole subtree. Instead every block is attempted, and the
-	// original error is returned at the end alongside everything recovered.
-	var firstError error
-	recordError := func(err error) {
-		if firstError == nil {
-			firstError = err
-		}
-	}
+	// What the holes check after the loop needs: whether block 0 is a data
+	// block, which puts the directory in leaf or node format, and where the
+	// first hole is, if there is one.
+	firstBlockIsData := false
+	sawHole := false
+	var firstHole uint64
 
 	buffer := make([]byte, directoryBlockSize)
 
@@ -437,11 +479,50 @@ func (v *Volume) scanBlockDirectory(inode *Inode, listing DirectoryListing, opti
 
 		block := buffer[:n]
 		kind, _ := classifyDirectoryBlock(block)
+		if blockIndex == 0 {
+			firstBlockIsData = kind == dirBlockKindData
+		}
 		switch kind {
 		case dirBlockKindData, dirBlockKindBlock:
 		case dirBlockKindEmpty:
 			// Freed data blocks are punched out of the directory's logical
-			// space, so an all-zero block is a normal hole.
+			// space, and an unmapped block reads as zeros: a normal hole, as
+			// long as the hash index agrees, which is checked once the loop is
+			// done. Never the first, though. It holds "." and "..", which XFS
+			// never removes, so it is never freed; when nothing maps it, its
+			// mapping was lost and the entries it held with it.
+			if !v.mapsWrittenData(inode, blockOffset, blockOffset+uint64(n)) {
+				if blockIndex != 0 {
+					if !sawHole {
+						sawHole, firstHole = true, blockOffset
+					}
+					continue
+				}
+				listing.Anomalies = append(listing.Anomalies, ReportAnomaly{
+					Code:     "directory_first_block_missing",
+					Severity: "error",
+					Inode:    listing.InodeNumber,
+					Message:  "directory block 0 has nothing on disk, though every directory keeps . and .. there",
+				})
+				if !options.BestEffort {
+					recordError(wrapParseError(0, "directory_first_block_missing", ErrInvalidInode))
+				}
+				continue
+			}
+			// A mapped block of zeros was never a directory block, since every
+			// one starts with a magic number. Damage, or a region of a sparse
+			// disk image that was never written, puts it there, and whatever
+			// entries the block held are gone. Skipping it as a hole would
+			// list the directory as complete without them.
+			listing.Anomalies = append(listing.Anomalies, ReportAnomaly{
+				Code:     "directory_block_zeroed",
+				Severity: "error",
+				Inode:    listing.InodeNumber,
+				Message:  fmt.Sprintf("directory block %d is mapped to disk but holds only zeros", blockIndex),
+			})
+			if !options.BestEffort {
+				recordError(wrapParseError(int64(blockOffset), "directory_block_zeroed", ErrInvalidInode))
+			}
 			continue
 		default:
 			anomaly := ReportAnomaly{
@@ -507,7 +588,116 @@ func (v *Volume) scanBlockDirectory(inode *Inode, listing DirectoryListing, opti
 		}
 	}
 
+	// A block whose mapping was lost reads exactly like one XFS freed, so a
+	// hole is taken for a freed block only once the hash index, which names
+	// the block of every live entry, agrees that none is there. A directory
+	// whose first block is a block-format block has no index and a single
+	// block, so its holes can only be a di_size past that block. One with no
+	// hole never pays for reading the index, and a scan the caller cut short
+	// knows it is partial already.
+	if sawHole && firstBlockIsData && !listing.Truncated {
+		if anomaly, err := v.checkHolesAgainstIndex(inode, firstHole, total, directoryBlockSize, maxBlocks); err != nil {
+			anomaly.Inode = listing.InodeNumber
+			listing.Anomalies = append(listing.Anomalies, anomaly)
+			if !options.BestEffort {
+				recordError(err)
+			}
+		}
+	}
+
 	return listing, scanError(listing, options, firstError)
+}
+
+// checkHolesAgainstIndex reads a leaf- or node-format directory's hash index
+// to tell the holes XFS left by freeing a block from blocks whose mapping was
+// lost. It returns an anomaly and an error for what it found, or a nil error
+// when every live entry the index names lies in data the scan read.
+//
+// scanned is how far into the data space the scan read. maxLeafBlocks bounds
+// the index read the way the scan's own block cap bounds the data read, so an
+// index the scan could have listed is never too large to check.
+func (v *Volume) checkHolesAgainstIndex(inode *Inode, firstHole, scanned, directoryBlockSize, maxLeafBlocks uint64) (ReportAnomaly, error) {
+	missing := uint64(math.MaxUint64)
+	indexErr := v.forEachDirectoryLeafEntry(inode, maxLeafBlocks, func(entry directoryLeafEntry) error {
+		if entry.Address == 0 {
+			return nil
+		}
+		offset := directoryAddressToOffset(entry.Address)
+		blockStart := offset - offset%directoryBlockSize
+		if blockStart >= missing {
+			return nil
+		}
+		if blockStart < scanned && v.mapsWrittenData(inode, blockStart, blockStart+directoryBlockSize) {
+			return nil
+		}
+		missing = blockStart
+		return nil
+	})
+
+	// A block the index names is gone whether or not the rest of the index
+	// could be read, so that is the stronger finding.
+	if missing != math.MaxUint64 {
+		return ReportAnomaly{
+			Code:     "directory_indexed_block_missing",
+			Severity: "error",
+			Message: fmt.Sprintf("the hash index names entries in directory block %d, but the scan found no data there",
+				missing/directoryBlockSize),
+		}, wrapParseError(int64(missing), "directory_indexed_block_missing", ErrInvalidInode)
+	}
+	if indexErr != nil {
+		return ReportAnomaly{
+			Code:     "directory_hole_unverified",
+			Severity: "error",
+			Message: fmt.Sprintf("directory block %d is a hole, and the hash index that would show it was freed cannot be read: %v",
+				firstHole/directoryBlockSize, indexErr),
+		}, fmt.Errorf("%w: %w",
+			wrapParseError(int64(firstHole), "directory_hole_unverified", ErrInvalidInode), indexErr)
+	}
+	return ReportAnomaly{}, nil
+}
+
+// mapsWrittenData reports whether any byte in [start, end) of a directory's
+// data fork is mapped to written disk blocks. Bytes in a hole or an unwritten
+// extent read as zeros by definition, so only written ones can hold entries
+// that a scan has lost.
+func (v *Volume) mapsWrittenData(inode *Inode, start, end uint64) bool {
+	blockSize := uint64(v.ioh.blockSize)
+	if blockSize == 0 || inode.ForkType == ForkTypeInlineData || start >= end {
+		return false
+	}
+	return writtenExtentInRange(inode.DataExtents, start/blockSize, (end+blockSize-1)/blockSize)
+}
+
+// strayDirectoryData reports whether a directory's data fork maps written
+// blocks where no directory block can be, and the byte offset the first such
+// range starts at.
+//
+// XFS keeps di_size one past the last data block and maps nothing past its
+// three directory spaces, so a written block past di_size in the data space,
+// or past dirSpaceEnd, was put there by a damaged extent map. A scan reads
+// neither range, so whatever entries the block holds would go missing.
+func (v *Volume) strayDirectoryData(inode *Inode, directoryBlockSize uint64) (uint64, bool) {
+	blockSize := uint64(v.ioh.blockSize)
+	if blockSize == 0 || directoryBlockSize == 0 || inode.ForkType == ForkTypeInlineData {
+		return 0, false
+	}
+
+	// An unaligned di_size still has the directory block it ends in scanned,
+	// so the data space is read up to the next directory block boundary.
+	dataEnd := min(inode.Size, dirLeafSpaceOffset)
+	if partial := dataEnd % directoryBlockSize; partial != 0 {
+		dataEnd += directoryBlockSize - partial
+	}
+	if v.mapsWrittenData(inode, dataEnd, dirLeafSpaceOffset) {
+		return dataEnd, true
+	}
+
+	// Extent offsets run to 2^54 blocks, past the last byte offset a uint64
+	// can hold, so this range is bounded in blocks rather than in bytes.
+	if writtenExtentInRange(inode.DataExtents, dirSpaceEnd/blockSize, math.MaxUint64) {
+		return dirSpaceEnd, true
+	}
+	return 0, false
 }
 
 // scanError reports the outcome of a completed block walk.

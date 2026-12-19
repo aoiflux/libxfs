@@ -144,6 +144,28 @@ func normalizeExtents(extents []Extent) []Extent {
 	return normalized
 }
 
+// writtenExtentInRange reports whether any logical block in [firstBlock,
+// endBlock) is mapped to written disk blocks, rather than lying in a hole or an
+// unwritten extent, both of which read as zeros by definition.
+//
+// extents must be sorted, as normalizeExtents leaves them. The loop steps from
+// extent to extent rather than block to block, so a range spanning a vast hole
+// costs no more than a small one.
+func writtenExtentInRange(extents []Extent, firstBlock, endBlock uint64) bool {
+	for block := firstBlock; block < endBlock; {
+		extent, nextMapped := findExtentForBlock(extents, block)
+		if extent == nil {
+			block = nextMapped
+			continue
+		}
+		if extent.RangeFlags&ExtentFlagSparse == 0 {
+			return true
+		}
+		block = extent.LogicalBlockNumber + uint64(extent.NumberOfBlocks)
+	}
+	return false
+}
+
 // fillSparseExtents inserts explicit sparse runs for the gaps in a fork.
 //
 // extents must already have been through normalizeExtents. numberOfBlocks is

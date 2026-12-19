@@ -147,7 +147,9 @@ jobs:
             FuzzParseInode \
             FuzzParseBlockDirectoryEntriesEnd \
             FuzzParseInodeChunkRecord \
-            FuzzEnumerateAllocatedInodes
+            FuzzEnumerateAllocatedInodes \
+            FuzzWalkStrictNeverLosesEntries \
+            FuzzWalkSkipsAgreeWithStrict
           do
             echo "== $target =="
             go test -run '^$' -fuzz "^${target}$" -fuzztime 30s .
