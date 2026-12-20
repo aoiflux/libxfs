@@ -152,102 +152,112 @@ func digestOf(value string) string {
 //
 // It derives every expectation from the oracle, never from libxfs, so that a
 // regenerated manifest cannot quietly bless a regression.
+//
+// Each case is a subtest so that -run can name the cases to write.
+// tools/corpus/mkfixtures.sh names the ones it rebuilt: a manifest rewritten
+// for any other case would describe the current corpus image, not the older
+// one its fixture image was made from.
 func TestWriteCorpusFixtureManifests(t *testing.T) {
 	if os.Getenv(fixtureWriteEnvVar) == "" {
 		t.Skipf("%s not set; not regenerating committed fixtures", fixtureWriteEnvVar)
 	}
 
 	for _, corpus := range loadCorpus(t) {
-		target := filepath.Join(fixtureCorpusDir, corpus.Name)
-		if _, err := os.Stat(filepath.Join(target, "image.img.gz")); err != nil {
-			t.Logf("case %s has no committed image; skipping its manifest", corpus.Name)
-			continue
-		}
-
-		expected := corpus.expectedPaths()
-		manifest := fixtureManifest{
-			Case:               corpus.Name,
-			Generator:          readGeneratorLine(corpus.Dir),
-			OracleUsed:         "kernel mount and xfs_db",
-			BlockSize:          corpus.BlockSize,
-			DirectoryBlockSize: corpus.DirectoryBlockSize,
-			RootInode:          corpus.RootInode,
-			TotalPaths:         len(expected),
-			TotalDirectories:   len(corpus.Directories),
-			PathSetSHA256:      digestOf(canonicalPathSet(expected)),
-		}
-		if corpus.attributesKnown() {
-			manifest.AttributeSetSHA256 = digestOf(canonicalAttributeSet(expected))
-		} else {
-			manifest.OracleUsed = "xfs_db only (image is not mountable on this kernel)"
-		}
-
-		counts := map[string]int{}
-		for path := range expected {
-			if path != "/" {
-				counts[parentPath(path)]++
-			}
-		}
-		for inode, directory := range corpus.Directories {
-			manifest.Directories = append(manifest.Directories, fixtureDirectory{
-				Path:         directory.Path,
-				Inode:        inode,
-				SourceFormat: directory.IndexFormat,
-				Entries:      counts[directory.Path],
-			})
-		}
-		sort.Slice(manifest.Directories, func(i, j int) bool {
-			return manifest.Directories[i].Path < manifest.Directories[j].Path
+		t.Run(corpus.Name, func(t *testing.T) {
+			writeCorpusFixtureManifest(t, corpus)
 		})
-
-		if len(corpus.DeletedNames) > 0 {
-			manifest.DeletedDirectory = corpus.NcheckPaths["/target"]
-			manifest.DeletedNames = append([]string(nil), corpus.DeletedNames...)
-			sort.Strings(manifest.DeletedNames)
-		}
-
-		manifest.Icount = corpus.Icount
-		manifest.Ifree = corpus.Ifree
-		manifest.AllocatedInodes = corpus.totalAllocatedInodes()
-		manifest.LazyCounters = corpus.LazyCounters
-		manifest.MetadataInodes = append([]uint64(nil), corpus.MetadataInodes...)
-		sort.Slice(manifest.MetadataInodes, func(i, j int) bool {
-			return manifest.MetadataInodes[i] < manifest.MetadataInodes[j]
-		})
-		for _, group := range corpus.AllocationGroups {
-			manifest.AllocationGroups = append(manifest.AllocationGroups, fixtureAllocationGroup{
-				Count:     group.Count,
-				FreeCount: group.FreeCount,
-			})
-		}
-		manifest.UnlinkedInodes = corpus.unlinkedChainHeads()
-
-		// Derived from the oracle alone. The reachable set is the distinct
-		// inodes xfs_db can name from the directory tree; the deleted-while-open
-		// set was recorded by the corpus builder as it unlinked them; the
-		// filesystem's own inodes come from the superblock. What is left over is
-		// unreferenced.
-		manifest.ReachableInodes = uint64(corpus.distinctNamedInodes())
-		manifest.UnlinkedInodeCount = uint64(len(corpus.DeletedWhileOpen))
-		accountedFor := manifest.ReachableInodes +
-			uint64(len(manifest.MetadataInodes)) +
-			manifest.UnlinkedInodeCount
-		if manifest.AllocatedInodes < accountedFor {
-			t.Fatalf("case %s: the oracle names %d inodes but says only %d are allocated",
-				corpus.Name, accountedFor, manifest.AllocatedInodes)
-		}
-		manifest.UnreferencedInodes = manifest.AllocatedInodes - accountedFor
-
-		encoded, err := json.MarshalIndent(manifest, "", "  ")
-		if err != nil {
-			t.Fatalf("case %s: %v", corpus.Name, err)
-		}
-		if err := os.WriteFile(filepath.Join(target, "manifest.json"), append(encoded, '\n'), 0o644); err != nil {
-			t.Fatalf("case %s: %v", corpus.Name, err)
-		}
-		t.Logf("wrote %s/manifest.json (%d paths, %d directories)",
-			target, manifest.TotalPaths, manifest.TotalDirectories)
 	}
+}
+
+func writeCorpusFixtureManifest(t *testing.T, corpus corpusCase) {
+	target := filepath.Join(fixtureCorpusDir, corpus.Name)
+	if _, err := os.Stat(filepath.Join(target, "image.img.gz")); err != nil {
+		t.Skipf("case %s has no committed image; skipping its manifest", corpus.Name)
+	}
+
+	expected := corpus.expectedPaths()
+	manifest := fixtureManifest{
+		Case:               corpus.Name,
+		Generator:          readGeneratorLine(corpus.Dir),
+		OracleUsed:         "kernel mount and xfs_db",
+		BlockSize:          corpus.BlockSize,
+		DirectoryBlockSize: corpus.DirectoryBlockSize,
+		RootInode:          corpus.RootInode,
+		TotalPaths:         len(expected),
+		TotalDirectories:   len(corpus.Directories),
+		PathSetSHA256:      digestOf(canonicalPathSet(expected)),
+	}
+	if corpus.attributesKnown() {
+		manifest.AttributeSetSHA256 = digestOf(canonicalAttributeSet(expected))
+	} else {
+		manifest.OracleUsed = "xfs_db only (image is not mountable on this kernel)"
+	}
+
+	counts := map[string]int{}
+	for path := range expected {
+		if path != "/" {
+			counts[parentPath(path)]++
+		}
+	}
+	for inode, directory := range corpus.Directories {
+		manifest.Directories = append(manifest.Directories, fixtureDirectory{
+			Path:         directory.Path,
+			Inode:        inode,
+			SourceFormat: directory.IndexFormat,
+			Entries:      counts[directory.Path],
+		})
+	}
+	sort.Slice(manifest.Directories, func(i, j int) bool {
+		return manifest.Directories[i].Path < manifest.Directories[j].Path
+	})
+
+	if len(corpus.DeletedNames) > 0 {
+		manifest.DeletedDirectory = corpus.NcheckPaths["/target"]
+		manifest.DeletedNames = append([]string(nil), corpus.DeletedNames...)
+		sort.Strings(manifest.DeletedNames)
+	}
+
+	manifest.Icount = corpus.Icount
+	manifest.Ifree = corpus.Ifree
+	manifest.AllocatedInodes = corpus.totalAllocatedInodes()
+	manifest.LazyCounters = corpus.LazyCounters
+	manifest.MetadataInodes = append([]uint64(nil), corpus.MetadataInodes...)
+	sort.Slice(manifest.MetadataInodes, func(i, j int) bool {
+		return manifest.MetadataInodes[i] < manifest.MetadataInodes[j]
+	})
+	for _, group := range corpus.AllocationGroups {
+		manifest.AllocationGroups = append(manifest.AllocationGroups, fixtureAllocationGroup{
+			Count:     group.Count,
+			FreeCount: group.FreeCount,
+		})
+	}
+	manifest.UnlinkedInodes = corpus.unlinkedChainHeads()
+
+	// Derived from the oracle alone. The reachable set is the distinct
+	// inodes xfs_db can name from the directory tree; the deleted-while-open
+	// set was recorded by the corpus builder as it unlinked them; the
+	// filesystem's own inodes come from the superblock. What is left over is
+	// unreferenced.
+	manifest.ReachableInodes = uint64(corpus.distinctNamedInodes())
+	manifest.UnlinkedInodeCount = uint64(len(corpus.DeletedWhileOpen))
+	accountedFor := manifest.ReachableInodes +
+		uint64(len(manifest.MetadataInodes)) +
+		manifest.UnlinkedInodeCount
+	if manifest.AllocatedInodes < accountedFor {
+		t.Fatalf("case %s: the oracle names %d inodes but says only %d are allocated",
+			corpus.Name, accountedFor, manifest.AllocatedInodes)
+	}
+	manifest.UnreferencedInodes = manifest.AllocatedInodes - accountedFor
+
+	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatalf("case %s: %v", corpus.Name, err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "manifest.json"), append(encoded, '\n'), 0o644); err != nil {
+		t.Fatalf("case %s: %v", corpus.Name, err)
+	}
+	t.Logf("wrote %s/manifest.json (%d paths, %d directories)",
+		target, manifest.TotalPaths, manifest.TotalDirectories)
 }
 
 func readGeneratorLine(caseDir string) string {

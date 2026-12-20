@@ -197,6 +197,14 @@ All three reach a walk as any other listing failure does: `DIRECTORY_LIST_FAILED
   builds came out identical. Its log still holds nine records over 32 KiB, the
   size that needs extension headers. Its manifest is regenerated; a full
   rebuild left the other twenty unchanged.
+- `tools/corpus/mkfixtures.sh` failed whenever it was given case names. It
+  rebuilt only those fixtures, but its manifest writer then rewrote the
+  manifest of every case with a fixture image, from the current corpus,
+  whichever image the fixture held, and the script stopped on its own count of
+  one built against twenty-one written. Each case is now a subtest of the
+  writer, and the script names the ones it built. A named case with no image,
+  or a name `go test -run` could misread, stops the run before anything is
+  built.
 - Checksum verification is held against checksums XFS computed: the
   superblock and every inode a walk reaches in each corpus image, about 78,000
   inodes across the 19 v5 images, and, in memory, a volume with 1 KiB sectors,

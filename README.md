@@ -803,7 +803,8 @@ sudo bash tools/corpus/mkfixtures.sh
 ```
 
 This writes a metadata-only copy of each image, produced with `xfs_metadump`,
-next to its manifest. Once built, `go test ./...` checks them on any platform
+next to its manifest. Name cases (`mkfixtures.sh sf node`) to rebuild only
+those; every other image and manifest is left as it was. Once built, `go test ./...` checks them on any platform
 with no corpus, no root and no `xfsprogs`. Cases whose image has not been built
 are skipped, so the suite passes on a fresh checkout.
 

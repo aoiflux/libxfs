@@ -11,6 +11,7 @@
 #	sudo tools/corpus/mkoracle.sh
 #	tools/corpus/runtests.sh          # the fixtures must be built from images
 #	sudo tools/corpus/mkfixtures.sh   # that already passed the oracle tests
+#	sudo tools/corpus/mkfixtures.sh sf node   # named cases only
 #
 # xfs_metadump keeps metadata and zeroes file data, so a restored image is
 # structurally identical to the original and carries no file contents. That is
@@ -64,11 +65,27 @@ rm -rf "$WORK"
 mkdir -p "$WORK" "$FIXTURE_ROOT"
 
 names=("$@")
-if [ ${#names[@]} -eq 0 ]; then
+named_cases=${#names[@]}
+if [ "$named_cases" -eq 0 ]; then
 	mapfile -t names < <(find "$CORPUS_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
 fi
 
-built=0
+# Checked before anything is built, so that a bad name stops the run with no
+# case half done.
+for name in "${names[@]}"; do
+	# Each name becomes part of a go test -run pattern below, where any other
+	# character could select a different case or none.
+	case "$name" in
+	"" | *[!A-Za-z0-9_-]*) die "case name '$name' may hold only letters, digits, '-' and '_'" ;;
+	esac
+	# A case named on the command line and then left out would go unnoticed
+	# among the ones that were built.
+	if [ "$named_cases" -gt 0 ] && [ ! -f "$CORPUS_ROOT/$name/image.img" ]; then
+		die "$name: no image at $CORPUS_ROOT/$name/image.img"
+	fi
+done
+
+built_names=()
 for name in "${names[@]}"; do
 	image="$CORPUS_ROOT/$name/image.img"
 	[ -f "$image" ] || continue
@@ -109,7 +126,7 @@ for name in "${names[@]}"; do
 	fi
 
 	gzip -9 -c "$WORK/$name.img" > "$target/image.img.gz"
-	built=$((built + 1))
+	built_names+=("$name")
 	log "$name: $(du -h "$target/image.img.gz" | cut -f1) fixture"
 
 	# Each metadump is tens of megabytes and is of no further use once it has
@@ -118,17 +135,22 @@ for name in "${names[@]}"; do
 	rm -f "$WORK/$name.metadump" "$WORK/$name.img"
 done
 
+built=${#built_names[@]}
 [ "$built" -gt 0 ] || die "no fixtures built"
 
 # Manifests are written by the test binary, which already knows how to read the
 # oracle. Deriving them here would mean a second, divergent implementation.
 log "writing manifests from the oracle"
 cd "$REPO"
+# Only for the cases built above, each of which is a subtest of the writer.
+# Another case's manifest would be rewritten from the current corpus image
+# while its fixture image stayed the one an earlier run made from an older one.
+manifest_cases="^TestWriteCorpusFixtureManifests\$/^($(IFS='|'; printf '%s' "${built_names[*]}"))\$"
 # Not piped directly into a filter: a pipeline reports the exit status of its
 # last command, so a toolchain or test failure would be swallowed and the run
 # would report success having written no manifests at all.
 if ! env LIBXFS_CORPUS="$CORPUS_ROOT" LIBXFS_WRITE_FIXTURES=1 GOFLAGS=-buildvcs=false \
-	go test -count=1 -run TestWriteCorpusFixtureManifests -v . > "$WORK/manifests.log" 2>&1
+	go test -count=1 -run "$manifest_cases" -v . > "$WORK/manifests.log" 2>&1
 then
 	cat "$WORK/manifests.log" >&2
 	die "writing the fixture manifests failed"
