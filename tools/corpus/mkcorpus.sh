@@ -768,6 +768,10 @@ case_logbuf256k() {
 	begin_case logbuf256k -l size=64m
 	journal_workload
 
+	# journal_workload deletes a file, and the files created below would
+	# otherwise race the kernel for its inode number; see settle_inode_frees.
+	settle_inode_frees
+
 	# Wider work than the default case: a big log buffer only produces big
 	# records if there are big transactions to pack into one, and a record has
 	# to pass 32 KiB before it covers an extension header at all.
@@ -798,6 +802,19 @@ journal_workload() {
 	sync
 	rm -f "$MOUNTPOINT/journal/doomed.bin"
 	truncate -s 4096 "$MOUNTPOINT/journal/deep/medium.bin"
+}
+
+# settle_inode_frees returns once every inode deleted so far is really free.
+#
+# XFS frees a deleted inode in a background worker, after the unlink has already
+# returned, so a file created soon after a deletion may or may not be given the
+# deleted file's inode number. Unsettled, that made logbuf256k come out with
+# three different inode mappings in ten builds of the same script. Freezing
+# drains the worker's queue before it completes, and thawing then lets later
+# allocations start from the same state every time.
+settle_inode_frees() {
+	xfs_freeze -f "$MOUNTPOINT" || die "case $CASE_NAME: xfs_freeze -f failed"
+	xfs_freeze -u "$MOUNTPOINT" || die "case $CASE_NAME: xfs_freeze -u failed"
 }
 
 # snapshot_dirty_log freezes the mounted filesystem and keeps the image as it

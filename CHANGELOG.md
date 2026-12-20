@@ -188,6 +188,15 @@ All three reach a walk as any other listing failure does: `DIRECTORY_LIST_FAILED
   rather than skips, and the generations of all 114 directory inodes in the 22
   corpus images agree with xfs_db. A test against xfs_db's own output pins the
   reader where no corpus is built.
+- The `logbuf256k` case did not build the same image twice. XFS frees a
+  deleted inode in the background, after the unlink has returned, and the case
+  creates thousands of files straight after its workload deletes one, so which
+  of them took the freed inode number was a matter of timing: ten builds of the
+  same script gave three different inode maps. The build now freezes and thaws
+  the filesystem in between, which waits for the free to finish, and ten
+  builds came out identical. Its log still holds nine records over 32 KiB, the
+  size that needs extension headers. Its manifest is regenerated; a full
+  rebuild left the other twenty unchanged.
 - Checksum verification is held against checksums XFS computed: the
   superblock and every inode a walk reaches in each corpus image, about 78,000
   inodes across the 19 v5 images, and, in memory, a volume with 1 KiB sectors,
