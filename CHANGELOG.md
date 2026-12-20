@@ -181,6 +181,13 @@ All three reach a walk as any other listing failure does: `DIRECTORY_LIST_FAILED
   b-tree's copy of the one that still has free inodes.
   `TestSparseFixtureHoldsKernelSparseChunks` fails if a rebuild comes out
   without one.
+- The corpus check on inode generations compared none in 0.4.0 or 0.4.1. Its
+  reader looked for `core.gen=N` where xfs_db prints `core.gen = N`, and an
+  image with no generations was skipped, so every image was. The reader now
+  refuses a dump that leaves any inode without a generation, the test fails
+  rather than skips, and the generations of all 114 directory inodes in the 22
+  corpus images agree with xfs_db. A test against xfs_db's own output pins the
+  reader where no corpus is built.
 - Checksum verification is held against checksums XFS computed: the
   superblock and every inode a walk reaches in each corpus image, about 78,000
   inodes across the 19 v5 images, and, in memory, a volume with 1 KiB sectors,
